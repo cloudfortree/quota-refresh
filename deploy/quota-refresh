@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+if [ -r /etc/quota-refresh/env ]; then
+    set -a
+    . /etc/quota-refresh/env
+    set +a
+fi
+export PYTHONMALLOC=malloc MALLOC_ARENA_MAX=2
+cd /opt/quota-refresh/current
+exec /usr/bin/python3 -B -m quota_refresh "$@"

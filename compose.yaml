@@ -1,0 +1,59 @@
+x-app: &app
+  build: .
+  environment: &app-env
+    QR_DSN: host=db dbname=qrefresh user=qrefresh
+    QR_DB_PASSWORD_FILE: /run/secrets/db_password
+    QR_RUNNER: compose
+    # Override container timezone (defaults to UTC, e.g. QR_TZ=Asia/Shanghai)
+    QR_TZ: ${QR_TZ:-UTC}
+  secrets: [db_password]
+  volumes: [profiles:/var/lib/quota-refresh]
+  restart: unless-stopped
+services:
+  db:
+    image: postgres:18-bookworm
+    environment:
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+    secrets: [db_password]
+    volumes:
+      - postgres:/var/lib/postgresql
+      - ./deploy/compose-db.sh:/docker-entrypoint-initdb.d/01-quota.sh:ro
+    healthcheck:
+      test: [CMD-SHELL, "pg_isready -h 127.0.0.1 -U qrefresh -d qrefresh && psql -X -U qrefresh -d qrefresh -Atqc 'SELECT 1' | grep -qx 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+  init:
+    <<: *app
+    entrypoint: ["/bin/sh","-ec"]
+    command: ["quota-refresh init && quota-refresh seed"]
+    depends_on:
+      db: {condition: service_healthy}
+    restart: "no"
+  worker:
+    <<: *app
+    environment:
+      <<: *app-env
+      QR_CONSOLE_PORT: "0"
+    command: [worker]
+    depends_on:
+      init: {condition: service_completed_successfully}
+  console:
+    <<: *app
+    command: [console, --bind, 0.0.0.0]
+    healthcheck:
+      test: ["CMD", "curl", "--noproxy", "*", "--fail", "--silent", "--show-error", "--max-time", "4", "http://127.0.0.1:8765/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    ports: ["127.0.0.1:8765:8765"]
+    depends_on:
+      init: {condition: service_completed_successfully}
+secrets:
+  db_password:
+    file: ${QR_DB_SECRET_FILE:?Set QR_DB_SECRET_FILE to an absolute file path}
+volumes:
+  postgres:
+  profiles:

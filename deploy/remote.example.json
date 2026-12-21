@@ -1,0 +1,6 @@
+{
+  "server": "ubuntu@203.0.113.10",
+  "identityFile": "~/.ssh/id_ed25519",
+  "localPort": 8765,
+  "remotePort": 8765
+}

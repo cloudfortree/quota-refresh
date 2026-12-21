@@ -1,0 +1,83 @@
+name: Local checks and PostgreSQL
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+      - run: sh deploy/check.sh
+
+  postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    container: postgres:18-bookworm
+    services:
+      db:
+        image: postgres:18-bookworm
+        env:
+          POSTGRES_DB: qr_verify_ci
+          POSTGRES_USER: qr_ci
+          POSTGRES_PASSWORD: temporary_ci_fixture
+        options: >-
+          --health-cmd "pg_isready -U qr_ci -d qr_verify_ci"
+          --health-interval 5s --health-timeout 5s --health-retries 15
+    env:
+      QR_DSN: host=db dbname=qr_verify_ci user=qr_ci password=temporary_ci_fixture
+      QR_TEST_POSTGRES: "1"
+      QR_STATE: /tmp/qr-ci-state
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - name: Install test dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git openssh-client openssl python3 python3-venv tzdata
+          python3 -m venv /tmp/qr-venv
+          /tmp/qr-venv/bin/pip install "psycopg[binary]>=3.2,<4"
+          echo /tmp/qr-venv/bin >> "$GITHUB_PATH"
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Exercise the isolated schema and all integration tests
+        run: |
+          git config --system --add safe.directory "$(pwd)"
+          python3 -B -m quota_refresh init
+          sh deploy/check.sh
+      - name: Verify clean seed and encrypted PostgreSQL 18 round trip
+        run: |
+          python3 -B -m quota_refresh seed
+          python3 -B - <<'PY'
+          from quota_refresh import auth, console, db
+          with db.connect() as connection:
+              assert connection.info.dbname == "qr_verify_ci"
+              assert connection.info.server_version // 10000 == 18
+              assert "首次使用引导清单" in console.dashboard(connection, "fixture", 0)
+              admin = auth.create_admin_user(connection, "ci_admin", "OnlyForTests-456", enable_totp=True)
+              auth.PostgresSessionStore().create_session("ci_admin", user_id=admin["id"])
+          PY
+          umask 077
+          openssl rand -hex 32 > /tmp/qr-ci-pass
+          python3 -B -m quota_refresh backup --out /tmp/qr-ci.enc --encrypt --passphrase-file /tmp/qr-ci-pass
+          touch "$QR_STATE/obsolete"
+          python3 -B -m quota_refresh restore --in /tmp/qr-ci.enc --dry-run --passphrase-file /tmp/qr-ci-pass
+          test -e "$QR_STATE/obsolete"
+          python3 -B -m quota_refresh restore --in /tmp/qr-ci.enc --force --passphrase-file /tmp/qr-ci-pass
+          test ! -e "$QR_STATE/obsolete"
+          python3 -B - <<'PY'
+          from quota_refresh import auth, db
+          with db.connect() as connection:
+              assert not connection.execute("SELECT 1 FROM admin_sessions").fetchone()
+              assert auth.decrypt_totp_secret(connection.execute("SELECT totp_secret FROM admin_users WHERE username='ci_admin'").fetchone()["totp_secret"])
+          PY

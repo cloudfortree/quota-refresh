@@ -1,0 +1,13 @@
+**
+!Dockerfile
+!LICENSE
+!THIRD_PARTY_NOTICES
+!quota_refresh/
+!quota_refresh/*.py
+!quota_refresh/schema.sql
+!deploy/
+!deploy/install-clients.sh
+!deploy/quota-refresh
+!deploy/jobs/
+!deploy/jobs/prune-history
+!deploy/jobs/daily-doctor

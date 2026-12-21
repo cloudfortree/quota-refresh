@@ -1,0 +1,44 @@
+[Unit]
+Description=Subscription quota scheduler and local management console
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+User=qrefresh
+Group=qrefresh
+UMask=0077
+Environment=QR_CONSOLE_PORT=8765
+EnvironmentFile=-/etc/quota-refresh/env
+ExecStart=/usr/local/bin/quota-refresh worker
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=150
+Nice=10
+CPUSchedulingPolicy=batch
+CPUWeight=50
+CPUQuota=85%
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/quota-refresh
+# Defense-in-depth hardening compatible with bubblewrap user/mount/pid/ipc/uts namespaces.
+# Do NOT enable RestrictNamespaces=yes here.
+CapabilityBoundingSet=
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+TasksMax=512
+MemoryMax=2G
+
+[Install]
+WantedBy=multi-user.target

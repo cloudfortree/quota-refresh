@@ -1,7 +1,7 @@
 CREATE TABLE IF NOT EXISTS accounts (
     name text PRIMARY KEY, provider text NOT NULL, runner text NOT NULL,
     label text NOT NULL DEFAULT '', plan_tag text NOT NULL DEFAULT '',
-    probe_priority smallint, min_reset_at bigint,
+    probe_priority smallint, min_reset_at bigint, probe_reset_at bigint,
     enabled boolean NOT NULL DEFAULT true, wake boolean NOT NULL DEFAULT true,
     redeem boolean NOT NULL DEFAULT false, smart_redeem boolean NOT NULL DEFAULT false,
     poll_seconds integer NOT NULL DEFAULT 600 CHECK (poll_seconds BETWEEN 10 AND 86400),
@@ -19,6 +19,7 @@ ALTER TABLE accounts ADD COLUMN IF NOT EXISTS label text NOT NULL DEFAULT '';
 ALTER TABLE accounts ADD COLUMN IF NOT EXISTS plan_tag text NOT NULL DEFAULT '';
 ALTER TABLE accounts ADD COLUMN IF NOT EXISTS probe_priority smallint;
 ALTER TABLE accounts ADD COLUMN IF NOT EXISTS min_reset_at bigint;
+ALTER TABLE accounts ADD COLUMN IF NOT EXISTS probe_reset_at bigint;
 ALTER TABLE accounts ADD COLUMN IF NOT EXISTS smart_redeem boolean NOT NULL DEFAULT false;
 ALTER TABLE accounts ADD COLUMN IF NOT EXISTS window_modes jsonb;
 ALTER TABLE accounts ADD COLUMN IF NOT EXISTS wake_models jsonb NOT NULL DEFAULT '{}';

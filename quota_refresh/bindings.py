@@ -418,7 +418,7 @@ def claude_pool_family(group_name, group=None):
 
 
 def validate_pool_model(provider, model_id, models, group_name, group, *, configured=""):
-    """Validate that an explicit model override is eligible for the target quota pool (P2-04)."""
+    """Validate that an explicit model override is eligible for the target quota pool."""
     base = split_model_binding(model_id)[0]
     if not base:
         raise ValueError("模型标识不能为空")

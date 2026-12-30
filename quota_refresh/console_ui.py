@@ -18,6 +18,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import __version__ as APP_VERSION
 from .profiles import normalize_plan_badge, provider_title, workspace_display_name
+from .quota import ANCHOR_JITTER_SECONDS, is_floating_unstarted
 
 ZONE = ZoneInfo(os.environ.get("QR_TZ", "UTC"))
 PAGE = 25
@@ -40,6 +41,7 @@ LABELS = {
     "confirmed_global_reset": "已确认跨账号重置",
     "workspace_reset_confirmed": "同工作区已确认，全球范围待证实",
     "workspace_reset": "同工作区提前重置",
+    "unconfirmed_scope": "多账号提前重置 · 范围未证实",
     "isolated_single_account": "局部事件 · 已收敛停止",
     "card_reset_excluded": "重置卡兑换 · 已排除",
     "plan_change_excluded": "套餐变更 · 已排除",
@@ -242,11 +244,15 @@ def humanize_window_label(raw):
     return f"{minutes}min"
 
 
-def fmt_reset_html(stamp, *, disabled=False, ref_ts=None, window=None, renewing=True, compact=False):
+def fmt_reset_html(stamp, *, disabled=False, ref_ts=None, window=None, renewing=True, compact=False,
+                   provider=None, observed_at=None, anchor=None):
     if disabled:
         return '<span class="badge badge-muted">已停用</span>'
-    if not stamp:
-        if window is not None and not unstarted_full(window):
+    is_unstarted = window is not None and unstarted_full(
+        window, provider=provider, observed_at=observed_at, anchor=anchor,
+    )
+    if not stamp or is_unstarted:
+        if window is not None and not is_unstarted:
             return '<span class="badge badge-muted">刷新时间未知</span>'
         if not renewing:
             return '<span class="badge badge-muted">未开始计时</span>'
@@ -273,9 +279,22 @@ def remaining_value(w):
     return value if type(value) in (int, float) and math.isfinite(value) and value >= 0 else None
 
 
-def unstarted_full(w):
+def unstarted_full(w, *, provider=None, observed_at=None, anchor=None):
     remaining = remaining_value(w)
-    return not w.get("disabled") and not w.get("reset") and w.get("unit") == "fraction" and remaining is not None and remaining >= 1
+    if w.get("disabled") or w.get("unit") != "fraction" or remaining is None or remaining < 1:
+        return False
+    if not w.get("reset"):
+        return True
+    if not (provider and observed_at is not None and is_floating_unstarted(provider, w, observed_at)):
+        return False
+    # Respect wake-confirmed anchors within ANCHOR_JITTER_SECONDS so +-6s provider jitter
+    # after a locked wake is not mislabeled as unstarted/pending activation.
+    if isinstance(anchor, dict) and anchor.get("source") == "wake":
+        anc_rst = int(anchor.get("reset") or 0)
+        cur_rst = w.get("reset")
+        if observed_at < anc_rst and type(cur_rst) is int and abs(cur_rst - anc_rst) <= ANCHOR_JITTER_SECONDS:
+            return False
+    return True
 
 
 # ---------------------------------------------------------------------------

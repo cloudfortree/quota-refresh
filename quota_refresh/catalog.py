@@ -382,7 +382,7 @@ def attach_prices(provider, snap, book):
                     and time.time() - float(off_anth["fetched_at"]) < 7 * 86400 + 300)
             )
         )
-        # Per-model fallback order: fresh OpenRouter API -> official Anthropic -> stale OpenRouter fallback (P3-C).
+        # Per-model fallback order: fresh OpenRouter API -> official Anthropic -> stale OpenRouter fallback.
         claude_sources = []
         if isinstance(or_anth, dict) and or_anth.get("rates") and or_fresh_cl:
             claude_sources.append((or_anth, "openrouter_api"))

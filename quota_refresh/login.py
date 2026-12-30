@@ -681,6 +681,12 @@ def activate_verified(profile, provider, generation, snapshot, *, db=None, guard
                 if book is not None:
                     attach_prices(provider, snap_copy, book)
                 at = db_now()
+                from .db import snapshot_probe_summary, transition_account_generation
+                from .quota import analyze_snapshot_transition, snapshot_observed_at
+                if not snap_copy.get("window_obs"):
+                    _, init_obs, _ = analyze_snapshot_transition({}, snap_copy, at, at, provider=provider)
+                    if init_obs:
+                        snap_copy["window_obs"] = init_obs
                 old_sid = row.get("last_snapshot")
                 inserted = one(
                     conn,
@@ -689,19 +695,19 @@ def activate_verified(profile, provider, generation, snapshot, *, db=None, guard
                     (profile.account, generation, at, Jsonb(snap_copy)),
                 )
                 sid = inserted["id"] if inserted else old_sid
-                from .db import transition_account_generation
                 transition_account_generation(
                     conn, profile.account, provider, row.get("generation"), generation, pinned=pinned, who=who,
                 )
-                plan_tag, prio, min_reset = snapshot_summary_fields(
+                plan_tag, prio, min_reset, probe_reset = snapshot_probe_summary(
                     provider, snap_copy, at,
                     targets=row.get("targets"), wake=row.get("wake", True), redeem=row.get("redeem", False),
+                    observed_at=snapshot_observed_at(snap_copy, at),
                 )
                 conn.execute(
-                    """UPDATE accounts SET generation=%s,identity=%s,plan_tag=%s,probe_priority=%s,min_reset_at=%s,
+                    """UPDATE accounts SET generation=%s,identity=%s,plan_tag=%s,probe_priority=%s,min_reset_at=%s,probe_reset_at=%s,
                        last_snapshot=COALESCE(%s, last_snapshot),last_seen=%s,
                        status='ready',error=NULL,failures=0,due_at=0 WHERE name=%s""",
-                    (generation, Jsonb(who), plan_tag, prio, min_reset, sid, at, profile.account),
+                    (generation, Jsonb(who), plan_tag, prio, min_reset, probe_reset, sid, at, profile.account),
                 )
                 if old_sid is not None and old_sid != sid:
                     strip_superseded_models(conn, old_sid)

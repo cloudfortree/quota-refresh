@@ -421,6 +421,7 @@ class Codex:
                     if refresh:
                         raise
             snapshot = codex_snapshot(account, limits)
+            snapshot["observed_at"] = int(time.time())
             try:
                 snapshot["models"] = self._cached_models(rpc)
             except (ProviderError, OSError, KeyError, TypeError):
@@ -776,6 +777,7 @@ class Antigravity:
     def read_usage(self, *, verify_identity=False):
         self._ensure_version()
         snapshot = agy_snapshot(self.report(["-p", "/usage"]))
+        snapshot["observed_at"] = int(time.time())
         if verify_identity and not str(snapshot.get("email") or "").strip():
             meta = self._read_account_meta(force=True)
             live_email = str(meta.get("email") or "").strip() if meta.get("live_email") is True else ""

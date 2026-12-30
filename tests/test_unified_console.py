@@ -383,7 +383,7 @@ class DualListenerConsoleTests(unittest.TestCase):
 
         pub_origin = f"http://127.0.0.1:{self.public_port}"
         proxy_https = {"X-Forwarded-Proto": "https"}
-        # Without X-Forwarded-Proto: https on a proxy listener (allow_http=False), plaintext HTTP is rejected before form read (P1-07).
+        # Without X-Forwarded-Proto: https on a proxy listener (allow_http=False), plaintext HTTP is rejected before form read.
         for method, path in (("GET", "/"), ("POST", "/auth/login")):
             conn = HTTPConnection("127.0.0.1", self.public_port, timeout=5)
             conn.request(method, path, urlencode({"username": "ops", "password": "GoodPassword123"}) if method == "POST" else None,
@@ -562,6 +562,535 @@ class ActivityFeedTests(unittest.TestCase):
         self.assertIn("collect", [i["kind"] for i in items])
         only_codex = console_pages.collect_activity(FeedDB(), principal=admin, provider="antigravity")
         self.assertEqual(only_codex, [])
+
+    def test_round2_p3_01_02_console_floating_status_and_global_upgrade_activity_filter(self):
+        # Codex floating `now + duration` placeholder never shows contradictory countdown + pending activation.
+        obs_ts = 1_767_000_000
+        ref_ts = obs_ts + 30
+        floating_snap = {
+            "observed_at": obs_ts,
+            "allowed": True,
+            "plan": "team",
+            "cards": [],
+            "groups": {
+                "codex": {
+                    "blocked": False,
+                    "windows": {
+                        "primary": {"label": "300 min", "minutes": 300, "remaining": 1.0, "unit": "fraction", "reset": obs_ts + 18000, "disabled": False},
+                        "secondary": {"label": "10080 min", "minutes": 10080, "remaining": 1.0, "unit": "fraction", "reset": obs_ts + 604800, "disabled": False},
+                    },
+                }
+            },
+        }
+        acct = {
+            "name": "cx_ui_float", "provider": "codex", "enabled": True, "wake": True,
+            "targets": {"codex": "gpt-6-luna"}, "window_modes": None, "last_seen": obs_ts + 5,
+            "status": "ready", "generation": "g1",
+        }
+        tone, msg = console._account_event(acct, floating_snap, ref_ts)
+        self.assertEqual(tone, "badge-amber")
+        self.assertIn("待唤醒", msg)
+        self.assertNotIn("最近刷新", msg)
+
+        # Latest wake phase awareness: observe -> 等待锁定, retry_after -> 等待补发, unstarted_limit -> 已达本轮上限.
+        _, msg_obs = console._account_event(acct, floating_snap, ref_ts, latest_wakes={"codex": {"state": "observe", "outcome": "sent", "context": {}}})
+        self.assertIn("等待锁定", msg_obs)
+        _, msg_retry = console._account_event(acct, floating_snap, ref_ts, latest_wakes={"codex": {"state": "pending", "outcome": None, "context": {"retry_after": ref_ts + 600}}})
+        self.assertIn("等待补发", msg_retry)
+        _, msg_lim = console._account_event(acct, floating_snap, ref_ts, latest_wakes={"codex": {"state": "done", "outcome": "unstarted_limit", "context": {}}})
+        self.assertIn("已达本轮上限", msg_lim)
+
+        w5 = floating_snap["groups"]["codex"]["windows"]["primary"]
+        html_rst = console.fmt_reset_html(w5["reset"], window=w5, ref_ts=ref_ts, renewing=True, provider="codex", observed_at=obs_ts)
+        self.assertIn("待激活计时", html_rst)
+        self.assertNotIn("5小时", html_rst)
+        short_s, week_s = console._quota_window_summary(floating_snap, ref_ts, provider="codex", observed_at=obs_ts)
+        self.assertIn("满额待激活", short_s)
+        self.assertIn("满额待激活", week_s)
+
+        # Filtering activity by the external upgrade verifier (or settled account) surfaces the global reset event
+        # and displays both workspace confirmation and global confirmation provenance.
+        class UpgradeFeedDB:
+            def execute(self, sql, args=()):
+                s = " ".join(sql.split())
+                if "FROM global_reset_events" in s:
+                    return FakeCursor([{
+                        "id": 9,
+                        "provider": "codex",
+                        "detected_at": NOW - 60,
+                        "confirmed_at": NOW - 20,
+                        "outcome": "confirmed_global_reset",
+                        "trigger_account": "acct_a",
+                        "verifier_account": "acct_c",
+                        "affected_accounts": 4,
+                        "detail": {
+                            "workspace_confirmed_at": NOW - 45,
+                            "workspace_verifier_account": "acct_b",
+                            "global_confirmed_at": NOW - 20,
+                            "global_verifier_account": "acct_c",
+                            "settled_accounts": ["acct_a", "acct_b", "acct_c", "acct_d"],
+                            "refreshed_accounts": ["acct_c", "acct_d"],
+                        },
+                    }])
+                if "FROM accounts" in s:
+                    return FakeCursor([
+                        {"name": n, "provider": "codex", "label": "", "identity": {}, "snap": {"email": f"{n}@example.com"}}
+                        for n in ("acct_a", "acct_b", "acct_c", "acct_d")
+                    ])
+                return FakeCursor([])
+
+        admin = auth.AuthPrincipal("root", "admin", "full", "c", scopes=auth.ALL_SCOPES)
+        for target_acct in ("acct_b", "acct_c", "acct_d"):
+            with self.subTest(account=target_acct):
+                ev_items = console_pages.collect_activity(
+                    UpgradeFeedDB(), principal=admin, kinds=["reset"], account=target_acct,
+                )
+                self.assertEqual(len(ev_items), 1)
+                self.assertIn("工作区确认", ev_items[0]["detail"])
+                self.assertIn("acct_b", ev_items[0]["detail"])
+                self.assertIn("全球确认", ev_items[0]["detail"])
+                self.assertIn("acct_c", ev_items[0]["detail"])
+
+    def test_round3_p3_01_overview_rail_cards_detail_consistency_anchor_uncertain_and_budget_delay(self):
+        # Overview, sidebar rail, accounts table, and account detail share one unified window/wake
+        # status resolver with batch-loaded latest pool wakes, respecting wake anchors (+6s jitter),
+        # uncertain / closed-attempted blocks, and rolling-budget due_at delays.
+        obs_ts = 1_767_000_000
+        ref_ts = obs_ts + 30
+        floating_snap = {
+            "observed_at": obs_ts,
+            "allowed": True,
+            "plan": "team",
+            "cards": [],
+            "groups": {
+                "codex": {
+                    "blocked": False,
+                    "windows": {
+                        "primary": {"label": "300 min", "minutes": 300, "remaining": 1.0, "unit": "fraction", "reset": obs_ts + 18000, "disabled": False},
+                        "secondary": {"label": "10080 min", "minutes": 10080, "remaining": 1.0, "unit": "fraction", "reset": obs_ts + 604800, "disabled": False},
+                    },
+                }
+            },
+        }
+        acct_base = {
+            "name": "cx_ui_r3", "provider": "codex", "runner": "oci", "label": "R3 UI",
+            "enabled": True, "wake": True, "redeem": False, "smart_redeem": False,
+            "poll_seconds": 600, "min_poll_seconds": 60, "accel_ratio": 0.25, "lead_seconds": 300,
+            "targets": {"codex": "gpt-6-luna"}, "window_modes": None, "wake_models": {},
+            "probe_configs": {}, "probe_state": {}, "identity": {"user": "u1", "workspace": "ws_1"},
+            "last_snapshot": 1, "last_seen": obs_ts + 5, "due_at": ref_ts + 300, "status": "ready", "error": None,
+            "failures": 0, "generation": "g1", "trashed_at": None, "trash_reason": "",
+        }
+
+        class _ConsoleR3DB:
+            def __init__(self, wake_row, snap_doc):
+                self.wake_row = wake_row
+                self.snap_doc = snap_doc
+                self.batch_calls = 0
+
+            def execute(self, sql, args=()):
+                s = " ".join(sql.split())
+                if "FROM accounts a LEFT JOIN snapshots s" in s:
+                    return FakeCursor([dict(acct_base, snap=self.snap_doc)])
+                if s.startswith("SELECT * FROM accounts WHERE name=%s"):
+                    return FakeCursor([dict(acct_base)])
+                if s.startswith("SELECT data FROM snapshots WHERE id=%s") or s.startswith("SELECT * FROM snapshots WHERE id=%s"):
+                    return FakeCursor([{"id": 1, "at": obs_ts + 5, "data": self.snap_doc}])
+                if "SELECT DISTINCT ON (account, generation, target)" in s:
+                    self.batch_calls += 1
+                    return FakeCursor([dict(self.wake_row, account="cx_ui_r3", generation="g1", target="codex")])
+                if "SELECT DISTINCT ON (target)" in s:
+                    return FakeCursor([dict(self.wake_row, target="codex")])
+                if "FROM price_catalogs" in s or "FROM probe_policies" in s or "FROM runners" in s or "FROM snapshots WHERE account=%s" in s or "FROM actions" in s or "FROM probe_results" in s or "FROM global_reset_events" in s or "FROM auth_audit_log" in s:
+                    return FakeCursor([])
+                return FakeCursor([])
+
+        # 1) Compare full dashboard() + account_page() + rail + card + table across all floating phases!
+        phase_cases = [
+            ("observe_sent", {"state": "observe", "outcome": "sent", "attempts": 1, "due_at": ref_ts + 15, "attempted_at": ref_ts - 5, "context": {}}, "等待锁定"),
+            ("unstarted_limit", {"state": "done", "outcome": "unstarted_limit", "attempts": 3, "due_at": ref_ts, "attempted_at": ref_ts - 20, "context": {}}, "已达本轮上限"),
+            ("done_uncertain", {"state": "done", "outcome": "uncertain", "attempts": 1, "due_at": ref_ts, "attempted_at": ref_ts - 20, "context": {}}, "结果待确认"),
+            ("closed_attempted", {"state": "closed", "outcome": "stopped_by_operator", "attempts": 1, "due_at": ref_ts, "attempted_at": ref_ts - 20, "context": {}}, "结果待确认"),
+            ("budget_due_at", {"state": "pending", "outcome": None, "attempts": 0, "due_at": ref_ts + 900, "attempted_at": None, "context": {"wait_reason": "budget_limit", "wait_until": ref_ts + 900}}, "预算冷却等待"),
+        ]
+        admin = auth.AuthPrincipal("root", "admin", "full", "c", scopes=auth.ALL_SCOPES)
+        fake_devs = mock.Mock()
+        fake_devs.current.return_value = {}
+        for cname, wrow, expect_text in phase_cases:
+            with self.subTest(phase=cname):
+                fdb = _ConsoleR3DB(wrow, floating_snap)
+                tok = console.set_context(console.ViewContext(principal=admin, path="/"))
+                try:
+                    with mock.patch.object(console, "now", return_value=ref_ts):
+                        dash_html = console.dashboard(fdb, "csrf-tok", 0, principal=admin, devices=fake_devs)
+                        detail_html = console.account_page(
+                            fdb, "cx_ui_r3", 0, "csrf-tok", fake_devs, principal=admin,
+                        )
+                    active_rows, _ = console._fetch_all_accounts(fdb)
+                    row = active_rows[0]
+                    rail_html = console._rail_item(row, "codex", "", ref_ts)
+                    card_html = console._account_overview_card(row, "csrf-tok", ref_ts)
+                    table_html = console._accounts_table(active_rows, "csrf-tok", ref_ts, {})
+                    detail_wakes = console._latest_pool_wakes(fdb, row)
+                    detail_badge = console._event_badge(row, floating_snap, ref_ts, latest_wakes=detail_wakes)
+                    _, _, preview_txt = console._floating_wake_phase(detail_wakes.get("codex"), ref_ts)
+                finally:
+                    console.reset_context(tok)
+                self.assertGreaterEqual(fdb.batch_calls, 1)
+                for view_name, html_txt in (
+                    ("dashboard", dash_html),
+                    ("account_page", detail_html),
+                    ("rail", rail_html),
+                    ("card", card_html),
+                    ("table", table_html),
+                    ("detail_badge", detail_badge),
+                ):
+                    self.assertIn(expect_text, html_txt, f"{cname}/{view_name}")
+                    self.assertNotIn("待唤醒 · 满额未计时", html_txt, f"{cname}/{view_name}")
+                if cname == "budget_due_at":
+                    self.assertIn("滚动预算冷却等待", preview_txt)
+                    self.assertIn("滚动预算冷却等待", detail_html)
+                if cname in ("done_uncertain", "closed_attempted"):
+                    self.assertIn("暂不自动重发", preview_txt)
+                    self.assertIn("暂不自动重发", dash_html)
+                    self.assertIn("暂不自动重发", detail_html)
+
+        # 2) Confirmed source='wake' anchor +6s jitter (still within +-15s floating tolerance, within ANCHOR_JITTER_SECONDS=12)
+        #    MUST NOT display as pending activation ("满额待激活" / "待激活计时" / "待唤醒")!
+        anchored_obs = obs_ts + 20
+        anchored_ref = anchored_obs + 2
+        anchored_snap = {
+            "observed_at": anchored_obs,
+            "allowed": True,
+            "plan": "team",
+            "cards": [],
+            "window_obs": {
+                "codex": {
+                    "anchored": {
+                        "primary": {"reset": obs_ts + 18000, "locked_at": obs_ts + 16, "dur": 18000, "source": "wake"},
+                        "secondary": {"reset": obs_ts + 604800, "locked_at": obs_ts + 16, "dur": 604800, "source": "wake"},
+                    }
+                }
+            },
+            "groups": {
+                "codex": {
+                    "blocked": False,
+                    "windows": {
+                        # +6s jitter past anchor (obs_ts + 18006 vs anchored_obs + 18000 => diff -14s, inside +-15s floating!)
+                        "primary": {"label": "300 min", "minutes": 300, "remaining": 1.0, "unit": "fraction", "reset": obs_ts + 18006, "disabled": False},
+                        "secondary": {"label": "10080 min", "minutes": 10080, "remaining": 1.0, "unit": "fraction", "reset": obs_ts + 604806, "disabled": False},
+                    },
+                }
+            },
+        }
+        acct_anc = dict(acct_base, last_seen=anchored_obs)
+        tone_a, msg_a = console._account_event(acct_anc, anchored_snap, anchored_ref)
+        self.assertEqual(tone_a, "badge-info")
+        self.assertIn("最近刷新", msg_a)
+        self.assertNotIn("待唤醒", msg_a)
+        short_a, week_a = console._quota_window_summary(anchored_snap, anchored_ref, provider="codex", observed_at=anchored_obs)
+        self.assertNotIn("满额待激活", short_a)
+        self.assertNotIn("满额待激活", week_a)
+        w5_a = anchored_snap["groups"]["codex"]["windows"]["primary"]
+        rst_a = console.fmt_reset_html(
+            w5_a["reset"], window=w5_a, ref_ts=anchored_ref, renewing=True,
+            provider="codex", observed_at=anchored_obs,
+            anchor=console._window_anchor(anchored_snap, "codex", "primary"),
+        )
+        self.assertNotIn("待激活计时", rst_a)
+
+    def test_round4_matrix13_per_window_console_matching_explicit_wait_reasons_and_unconfirmed_scope(self):
+        # Multi-case regression scenario:
+        # A) Old primary uncertain wake must NOT pollute an independently floating secondary window.
+        # B) Explicit wait_reason distinguishes quota_blocked, waiting_model, budget_limit, split_brain_retry,
+        #    never guessing budget_limit from a bare future due_at (and clears stale waiting_model).
+        # C) Post-3rd-lock rolling budget wait persisted on floating_episodes renders 预算冷却等待.
+        # D) unconfirmed_scope label renders explicitly (never 同工作区提前重置).
+        from quota_refresh import console_ui
+
+        self.assertIn("unconfirmed_scope", console_ui.LABELS)
+        self.assertNotEqual(console_ui.LABELS["unconfirmed_scope"], console_ui.LABELS["workspace_reset"])
+
+        obs_ts = 1_767_000_000
+        ref_ts = obs_ts + 10
+        acct_base = {
+            "name": "cx_ui_r4", "provider": "codex", "runner": "oci", "label": "R4 UI",
+            "enabled": True, "wake": True, "redeem": False, "smart_redeem": False,
+            "poll_seconds": 600, "min_poll_seconds": 60, "accel_ratio": 0.25, "lead_seconds": 300,
+            "targets": {"codex": "gpt-6-luna"}, "window_modes": None, "wake_models": {},
+            "probe_configs": {}, "probe_state": {}, "identity": {"user": "u1", "workspace": "ws_1"},
+            "last_snapshot": 1, "last_seen": obs_ts + 2, "due_at": ref_ts + 300, "status": "ready", "error": None,
+            "failures": 0, "generation": "g1", "trashed_at": None, "trash_reason": "",
+        }
+
+        # Counterexample A: primary active (70%), secondary floating (100%@obs+604800),
+        # latest wake is done/uncertain covering ONLY primary -> secondary shows 待唤醒 · 满额未计时!
+        snap_a = {
+            "observed_at": obs_ts, "allowed": True, "plan": "team", "cards": [],
+            "groups": {"codex": {"blocked": False, "windows": {
+                "primary": {"label": "300 min", "minutes": 300, "remaining": 0.7, "unit": "fraction", "reset": obs_ts + 9000, "disabled": False},
+                "secondary": {"label": "10080 min", "minutes": 10080, "remaining": 1.0, "unit": "fraction", "reset": obs_ts + 604800, "disabled": False},
+            }}},
+        }
+        primary_uncertain = {
+            "state": "done", "outcome": "uncertain", "attempts": 1, "due_at": obs_ts - 50,
+            "attempted_at": obs_ts - 150,
+            "context": {"signals": ["primary"], "covered_windows": {"primary": {"before_reset": obs_ts - 150, "dur": 18000, "floating": False}}},
+        }
+        _tone_a, ev_a = console._account_event(acct_base, snap_a, ref_ts, latest_wakes={"codex": primary_uncertain})
+        self.assertEqual(ev_a, "待唤醒 · 满额未计时")
+        _, lbl_sec, _ = console._floating_wake_phase(primary_uncertain, ref_ts, wid="secondary")
+        self.assertEqual(lbl_sec, "待激活计时")
+        _, lbl_pri, _ = console._floating_wake_phase(primary_uncertain, ref_ts, wid="primary")
+        self.assertEqual(lbl_pri, "结果待确认")
+
+        # Partial settlement window_outcomes={primary: limit, secondary: settled}
+        partial_act = {
+            "state": "done", "outcome": "unstarted_limit", "attempts": 3, "due_at": obs_ts - 10,
+            "attempted_at": obs_ts - 50,
+            "context": {"signals": ["primary", "secondary"], "window_outcomes": {"primary": "limit", "secondary": "settled"}},
+        }
+        self.assertEqual(console._floating_wake_phase(partial_act, ref_ts, wid="primary")[1], "已达本轮上限")
+        self.assertEqual(console._floating_wake_phase(partial_act, ref_ts, wid="secondary")[1], "待激活计时")
+
+        # Counterexample B: explicit wait_reason distinguishes quota_blocked vs budget_limit vs waiting_model vs bare due_at!
+        snap_both_flt = {
+            "observed_at": obs_ts, "allowed": True, "plan": "team", "cards": [],
+            "groups": {"codex": {"blocked": False, "windows": {
+                "primary": {"label": "300 min", "minutes": 300, "remaining": 1.0, "unit": "fraction", "reset": obs_ts + 18000, "disabled": False},
+                "secondary": {"label": "10080 min", "minutes": 10080, "remaining": 1.0, "unit": "fraction", "reset": obs_ts + 604800, "disabled": False},
+            }}},
+        }
+        for cname, wrow, expect_lbl, forbid_lbl in (
+            ("quota_blocked", {"state": "pending", "outcome": None, "attempts": 0, "due_at": ref_ts + 600, "context": {"signals": ["primary"], "wait_reason": "quota_blocked"}}, "额度受阻等待", "预算冷却等待"),
+            ("bare_future_due", {"state": "pending", "outcome": None, "attempts": 0, "due_at": ref_ts + 600, "context": {"signals": ["primary"]}}, "排队等待", "预算冷却等待"),
+            ("waiting_model", {"state": "pending", "outcome": "waiting_model", "attempts": 0, "due_at": ref_ts + 600, "context": {"signals": ["primary"], "wait_reason": "waiting_model"}}, "等待可用模型", "预算冷却等待"),
+            ("budget_limit", {"state": "pending", "outcome": None, "attempts": 0, "due_at": ref_ts + 600, "context": {"signals": ["primary"], "wait_reason": "budget_limit", "wait_until": ref_ts + 600}}, "预算冷却等待", "额度受阻等待"),
+        ):
+            with self.subTest(wait_case=cname):
+                _, lbl, _prev, ev_txt = console._resolve_floating_wake_status(wrow, ref_ts, wid="primary")
+                self.assertEqual(lbl, expect_lbl)
+                self.assertNotIn(forbid_lbl, ev_txt)
+
+        # Counterexample C: post-3rd-lock rolling budget wait persisted on floating_episodes (no pending row) -> 预算冷却等待!
+        import copy as _copy
+        snap_ep_budget = _copy.deepcopy(snap_both_flt)
+        snap_ep_budget["floating_episodes"] = {
+            "codex": {
+                "primary": {"start": obs_ts - 1500, "settled_attempt": 3, "settled_at": obs_ts - 599, "reappear_since": obs_ts, "wait_reason": "budget_limit", "wait_until": ref_ts + 300},
+                "secondary": {"start": obs_ts - 1500, "settled_attempt": 3, "settled_at": obs_ts - 599, "reappear_since": obs_ts, "wait_reason": "budget_limit", "wait_until": ref_ts + 300},
+            }
+        }
+        _tone_c, ev_c = console._account_event(acct_base, snap_ep_budget, ref_ts, latest_wakes={})
+        self.assertIn("预算冷却等待", ev_c)
+        self.assertNotIn("待唤醒 · 满额未计时", ev_c)
+
+        # End-to-end engine -> console check: waiting_model transitioning to quota_blocked clears stale waiting_model!
+        from quota_refresh import engine
+        from test_engine_and_providers import FakeDB, _snap
+        acc_e2e = dict(acct_base, name="cx_e2e_r4", targets={"codex": ""}, last_snapshot=None, last_seen=None)
+        fdb = FakeDB(acc_e2e)
+        at_e = 1000
+        cur_e = [dict(_snap(1.0, 19000, 1.0, 605800), models=[])]
+        cl_e = mock.Mock()
+        cl_e.read.side_effect = lambda: _copy.deepcopy(cur_e[0])
+        c0 = engine.Cycle(fdb, dict(fdb.account), "g1", cl_e, clock=lambda: at_e)
+        c0.read("poll")
+        c0.wake_one()
+        act_e, = fdb.actions.values()
+        self.assertEqual((act_e["outcome"], act_e["context"].get("wait_reason")), ("waiting_model", "waiting_model"))
+        self.assertEqual(console._floating_wake_phase(act_e, at_e + 5, wid="primary")[1], "等待可用模型")
+        # Models recover, but sibling secondary window is exhausted (0%) -> quota_blocked MUST clear waiting_model!
+        at_e = 1010
+        cur_e[0] = _snap(1.0, 19010, 0.0, 605810)
+        c1 = engine.Cycle(fdb, dict(fdb.account), "g1", cl_e, clock=lambda: at_e)
+        c1.read("poll")
+        c1.wake_one()
+        act_e, = fdb.actions.values()
+        self.assertIsNone(act_e["outcome"])
+        self.assertEqual(act_e["context"].get("wait_reason"), "quota_blocked")
+        lbl_qb = console._floating_wake_phase(act_e, at_e + 5, wid="primary")[1]
+        self.assertEqual(lbl_qb, "额度受阻等待")
+
+    def test_round5_matrix16_per_window_uncertain_and_limit_not_shadowed_by_sibling_sent_across_all_4_views(self):
+        # Multi-case regression scenario:
+        # 1) Old primary done/uncertain + newer secondary done/sent + primary re-floating:
+        #    engine persists `wait_reason="uncertain_blocked"` on primary's floating_episode so ALL 4 console
+        #    views (overview _account_event, sidebar _event_badge, card _account_event, detail _floating_wake_phase
+        #    badge + preview) show 结果待确认 (NEVER 待唤醒 · 满额未计时)!
+        # 2) Same non-shadowing guarantee when primary hit 3rd-attempt unstarted_limit (`limit_unsettled`)
+        #    and secondary later succeeded with a newer done/sent action!
+        import copy as _copy
+        from quota_refresh import engine
+        from test_engine_and_providers import FakeDB, _snap
+
+        acc = {
+            "name": "cx_ui_r5_m16", "provider": "codex", "runner": "oci", "label": "R5 M16",
+            "enabled": True, "wake": True, "redeem": False, "smart_redeem": False,
+            "poll_seconds": 600, "min_poll_seconds": 60, "accel_ratio": 0.25, "lead_seconds": 300,
+            "targets": {"codex": "gpt-6-luna"}, "window_modes": None, "wake_models": {},
+            "probe_configs": {}, "probe_state": {}, "identity": {"user": "u1", "workspace": "ws_1"},
+            "last_snapshot": None, "last_seen": None, "due_at": 0, "status": "ready", "error": None,
+            "failures": 0, "generation": "g1", "trashed_at": None, "trash_reason": "",
+        }
+        fdb = FakeDB(acc)
+        at = 900
+        cur = [_snap(0.5, 1000, 0.7, 500000)]
+        sends = []
+
+        class _M16Cl:
+            def read(self): return _copy.deepcopy(cur[0])
+            def wake(self, *a, **kw):
+                sends.append(at)
+                if len(sends) == 1:
+                    return "uncertain"
+                return "sent"
+
+        cl = _M16Cl()
+
+        def _poll(ts, doc):
+            nonlocal at
+            at = ts
+            cur[0] = doc
+            c = engine.Cycle(fdb, dict(fdb.account), "g1", cl, clock=lambda: at)
+            c.read("poll")
+            c.wake_one()
+            c.schedule()
+
+        # 900 baseline -> 1000 primary natural expiry -> done/uncertain at 1091.
+        _poll(900, _snap(0.5, 1000, 0.7, 500000))
+        _poll(1000, _snap(1.0, 1000, 0.7, 500000))
+        _poll(1091, _snap(1.0, 1000, 0.7, 500000))
+        self.assertEqual(sends, [1000])
+
+        # 1200: primary active (100%@19000, fixed), secondary independently floats -> wakes & locks!
+        _poll(1200, _snap(1.0, 19000, 1.0, 1200 + 604800))
+        _poll(1235, _snap(1.0, 19000, 0.99, 1202 + 604800))
+        self.assertEqual(sends, [1000, 1200])
+
+        # 1600..3400: primary re-floats while secondary stays fixed -> engine keeps blocking primary AND persists wait_reason!
+        for ts in (1600, 2200, 2800, 3400):
+            _poll(ts, _snap(1.0, ts + 18000, 0.99, 1202 + 604800))
+        self.assertEqual(sends, [1000, 1200])
+
+        latest_act = max(fdb.actions.values(), key=lambda a: a["id"])
+        self.assertEqual((latest_act["state"], latest_act["outcome"]), ("done", "sent"))
+        self.assertEqual(latest_act["context"].get("signals"), ["secondary"])
+        snap_now = fdb.snapshots[fdb.account["last_snapshot"]]["data"]
+        ep_pri = console._window_floating_episode(snap_now, "codex", "primary")
+        self.assertEqual((ep_pri or {}).get("wait_reason"), "uncertain_blocked")
+
+        # Verify ALL 4 console surfaces agree: Overview, Sidebar badge, Card event, Detail window badge & preview!
+        ref_ts = 3405
+        acct_view = dict(fdb.account)
+        latest_wakes = {"codex": latest_act}
+        # 1) Overview / Card _account_event
+        tone_ev, msg_ev = console._account_event(acct_view, snap_now, ref_ts, latest_wakes=latest_wakes)
+        self.assertEqual(tone_ev, "badge-amber")
+        self.assertIn("结果待确认", msg_ev)
+        self.assertNotIn("待唤醒 · 满额未计时", msg_ev)
+        # 2) Sidebar / Rail _event_badge HTML
+        badge_html = console._event_badge(acct_view, snap_now, ref_ts, latest_wakes=latest_wakes)
+        self.assertIn("结果待确认", badge_html)
+        self.assertNotIn("待唤醒 · 满额未计时", badge_html)
+        # 3 & 4) Detail per-window badge & preview via _floating_wake_phase
+        b_cls, b_lbl, b_prev = console._floating_wake_phase(latest_act, ref_ts, wid="primary", ep_info=ep_pri)
+        self.assertEqual(b_cls, "badge-amber")
+        self.assertEqual(b_lbl, "结果待确认")
+        self.assertIn("上次唤醒结果待确认", b_prev)
+
+        # Also verify limit_unsettled persisted on episode is not shadowed by newer sibling done/sent!
+        snap_lim = _copy.deepcopy(snap_now)
+        snap_lim["floating_episodes"]["codex"]["primary"]["wait_reason"] = "limit_unsettled"
+        ep_lim = console._window_floating_episode(snap_lim, "codex", "primary")
+        _, msg_lim = console._account_event(acct_view, snap_lim, ref_ts, latest_wakes=latest_wakes)
+        self.assertIn("已达本轮上限", msg_lim)
+        self.assertIn("已达本轮上限", console._event_badge(acct_view, snap_lim, ref_ts, latest_wakes=latest_wakes))
+        _, lbl_lim, prev_lim = console._floating_wake_phase(latest_act, ref_ts, wid="primary", ep_info=ep_lim)
+        self.assertEqual(lbl_lim, "已达本轮上限")
+        self.assertIn("已达本轮唤醒上限", prev_lim)
+
+    def test_round6_r5_p3_01_console_clears_stale_uncertain_after_verified_consumed_new_cycle(self):
+        # After primary natural-expiry uncertain at 1000 -> locked + consumed successor (60%@19002) ->
+        # manual_check observes new independent floating reset at 4000 (no new pending action yet, so latest
+        # pool action in DB is STILL the old 1000 done/uncertain), ALL console views MUST stop displaying
+        # stale "结果待确认 · 暂不自动重发" and agree with engine authorization!
+        import copy as _copy
+        from quota_refresh import engine
+        from test_engine_and_providers import FakeDB, _snap
+
+        acc = {
+            "name": "cx_ui_r6_p3_01", "provider": "codex", "runner": "oci", "label": "R6 P3-01",
+            "enabled": True, "wake": True, "redeem": False, "smart_redeem": False,
+            "poll_seconds": 600, "min_poll_seconds": 60, "accel_ratio": 0.25, "lead_seconds": 300,
+            "targets": {"codex": "gpt-6-luna"}, "window_modes": None, "wake_models": {},
+            "probe_configs": {}, "probe_state": {}, "identity": {"user": "u1", "workspace": "ws_1"},
+            "last_snapshot": None, "last_seen": None, "due_at": 0, "status": "ready", "error": None,
+            "failures": 0, "generation": "g1", "trashed_at": None, "trash_reason": "",
+        }
+        fdb = FakeDB(acc)
+        at = 900
+        cur = [_snap(0.5, 1000, 0.7, 500000)]
+        sends = []
+
+        class _P301Cl:
+            def read(self): return _copy.deepcopy(cur[0])
+            def wake(self, *a, **kw): sends.append(at); return "uncertain"
+
+        cl = _P301Cl()
+
+        def _poll(ts, doc, *, check_only=False):
+            nonlocal at
+            at = ts
+            cur[0] = doc
+            c = engine.Cycle(fdb, dict(fdb.account), "g1", cl, clock=lambda: at)
+            c.read("manual_check" if check_only else "poll")
+            if not check_only:
+                c.wake_one()
+            c.schedule(check_only=check_only)
+
+        _poll(900, _snap(0.5, 1000, 0.7, 500000))
+        _poll(1000, _snap(1.0, 1000, 0.7, 500000))
+        _poll(1002, _snap(0.98, 19002, 0.7, 500000))
+        _poll(1602, _snap(0.60, 19002, 0.7, 500000))
+        _poll(2202, _snap(0.55, 19002, 0.7, 500000))
+        self.assertEqual(sends, [1000])
+
+        # 4000: manual_check observes new independent floating reset -> engine unblocks (no uncertain_blocked),
+        # while latest DB wake row is STILL the old 1000 done/uncertain!
+        _poll(4000, _snap(1.0, 4000 + 18000, 0.7, 500000), check_only=True)
+        self.assertEqual(sends, [1000])
+        old_uncertain_act, = fdb.actions.values()
+        self.assertEqual((old_uncertain_act["state"], old_uncertain_act["outcome"]), ("done", "uncertain"))
+        snap_4000 = fdb.snapshots[fdb.account["last_snapshot"]]["data"]
+        ep_4000 = console._window_floating_episode(snap_4000, "codex", "primary")
+        self.assertEqual((ep_4000 or {}).get("start"), 4000)
+        self.assertIsNone((ep_4000 or {}).get("wait_reason"))
+
+        ref_ts = 4005
+        acct_view = dict(fdb.account)
+        latest_wakes = {"codex": old_uncertain_act}
+        # 1) Overview / Card _account_event
+        tone_ev, msg_ev = console._account_event(acct_view, snap_4000, ref_ts, latest_wakes=latest_wakes)
+        self.assertEqual(tone_ev, "badge-amber")
+        self.assertEqual(msg_ev, "待唤醒 · 满额未计时")
+        self.assertNotIn("结果待确认", msg_ev)
+        # 2) Sidebar / Rail _event_badge HTML
+        badge_html = console._event_badge(acct_view, snap_4000, ref_ts, latest_wakes=latest_wakes)
+        self.assertIn("待唤醒 · 满额未计时", badge_html)
+        self.assertNotIn("结果待确认", badge_html)
+        # 3 & 4) Detail per-window badge & preview via _floating_wake_phase
+        b_cls, b_lbl, b_prev = console._floating_wake_phase(
+            old_uncertain_act, ref_ts, wid="primary", ep_info=ep_4000, snap=snap_4000, group="codex", obs_ts=4000,
+        )
+        self.assertEqual(b_cls, "badge-amber")
+        self.assertEqual(b_lbl, "待激活计时")
+        self.assertNotIn("结果待确认", b_prev)
+
+        # Next scheduled normal poll at 4600 actually wakes cleanly!
+        next_due = fdb.account["due_at"]
+        _poll(next_due, _snap(1.0, next_due + 18000, 0.7, 500000))
+        self.assertEqual(sends, [1000, next_due])
 
 
 if __name__ == "__main__":

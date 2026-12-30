@@ -6,7 +6,7 @@
 
 面向 Codex、Antigravity 与 Claude 的自托管订阅额度调度器与统一 Web 管理台
 
-[![Version](https://img.shields.io/badge/version-1.0.0-0ea5e9.svg)](https://github.com/cloudfortree/quota-refresh/releases/tag/v1.0.0)
+[![Version](https://img.shields.io/badge/version-1.1.0-0ea5e9.svg)](https://github.com/cloudfortree/quota-refresh/releases/tag/v1.1.0)
 [![License: GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-2563eb.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776ab.svg)](#支持环境)
 [![PostgreSQL 18](https://img.shields.io/badge/postgresql-18-336791.svg)](#支持环境)
@@ -55,14 +55,15 @@ flowchart LR
 
 ### ⚡ 智能额度调度与极简唤醒
 - **多厂商窗口自动刷新**：按厂商实际返回的 5 小时与周窗口自动安排复查（支持仅有周限的订阅）。同一额度组多个窗口同时就绪时仅发送一条极简只读唤醒消息（默认 `Output OK only`，可选 `Reply OK only` / `Reply 1`），并分别核对各窗口计时是否推进。
+- **浮空未计时与防抽风回退加固**：基于独立额度观测时间戳（`observed_at`）统一识别 Antigravity 与 Codex 的浮空 `now + duration` 占位，通过逐窗锚点、双向 `±6 秒` 抖动观察与 30 分钟滚动自动唤醒总上限应对抽风回退和分裂脑，并在管理台全部视图统一展示逐窗等待状态。
 - **每个额度池独立控制**：账号详情页可单独开关任意额度池，对同时含 5 小时与周限的池选择「5h + 周限」或「仅周限」，也支持在设置中批量应用调度策略。
 - **官方目录、价表与生命周期选型**：自动拉取 OpenAI、Google Gemini、Anthropic Claude、Google Cloud Model Garden 与 Antigravity 官方公开价表及退役公告，自动排除已退役或即将下线的模型，按组内可比文本价格与最低推理等级（`low`）选出低成本模型。
 
 ### 🎯 重置卡、提前重置探测与模型测智
 - **Codex 重置卡兑换（方案 A）**：默认到期前 300 秒兜底；开启智能兑换后，当耗尽的 5 小时或周额度池自然重置晚于卡到期时，可提前兑换最早到期的一张卡，并通过持久化请求 UUID 幂等回放。
 - **Claude 限额重置自动化**：通过官方只读 `/api/oauth/usage` 读取额度与重置发放，仅在服务端返回 `usable_now` 且为 `next_grant_id` 时触发 `reset_rate_limits`，支持阻塞立即用、临期兜底与可选智能提前用。
-- **跨账号提前重置探测**：常规基准默认 `600 秒`、加速下限 `60 秒`、比例退避档位 `[0.25, 0.5]`（全部可自定义）。依据官方窗口重置时间、重置卡 `grantedAt` 守恒、套餐标识与实时 `loadCodeAssist` 复核区分同工作区与全球重置，单时钟低开销追踪跨数小时分批重置。
-- **内置模型指纹与测智模板**：可选开启定时推理测智与基于 [dubias](https://github.com/Ikaleio/dubias) 的模型指纹检测（默认关闭），支持留存历史结果并在前端快速对比。
+- **跨账号提前重置探测**：常规基准默认 `600 秒`、加速下限 `60 秒`、比例退避档位 `[0.25, 0.5]`（全部可自定义）。支持全员满额计时账号参与确认与旧波次原位跨工作区升级，依据官方窗口重置时间、重置卡 `grantedAt` 守恒、套餐标识与实时 `loadCodeAssist` 复核区分同工作区与全球重置，并在最外层事务提交后统一派发告警。
+- **内置模型指纹与测智模板**：可选开启定时推理测智、极短接梗预设 `dingdongji`（含严格关键字判分）以及基于 [dubias](https://github.com/Ikaleio/dubias) 的模型指纹检测（默认关闭），支持留存历史结果并在前端快速对比。
 
 ### 🔐 安全优先的自托管设计
 - **SSH 隧道 + 可选公网双入口**：默认仅监听服务器回环 `127.0.0.1:8765`（签名一次性票据，12 小时空闲 / 7 天绝对过期）。按需开启的公网入口强制要求 `scrypt` 密码 + 离线 RFC 6238 TOTP（`QR_PUBLIC_REQUIRE_TOTP=1`，首次初始化两阶段扫码校验）+ RBAC 角色（`admin` / `operator` / `viewer`）+ 持久化限流，支持内置 TLS、Caddy 反代与 Cloudflare Tunnel。

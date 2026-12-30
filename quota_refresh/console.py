@@ -136,7 +136,14 @@ from .db import (
     trash_account,
 )
 from .device import DEFAULT_MODES, DeviceLogins, SlotCreationDenied
-from .engine import plan_codex_redemptions, redeem_now, run_probe_now, wake_now
+from .engine import (
+    anchor_proves_new_cycle,
+    plan_codex_redemptions,
+    redeem_now,
+    run_probe_now,
+    wake_now,
+    window_blocked_by_uncertain,
+)
 from .errors import ERROR_CATALOG, STOPPED_DUE_AT, describe_error, redact_obj, redact_secrets
 from .imports import MAX_UPLOAD_BYTES, ImportJobs, parse_multipart, split_credential_entries
 from .login import Busy, import_auth
@@ -152,7 +159,7 @@ from .profiles import (
     short_account_id,
 )
 from .providers import PROVIDERS
-from .quota import ProviderError, unstarted_deadlines
+from .quota import ProviderError, snapshot_observed_at, unstarted_deadlines
 from .sentinel import serve_console_sentinel, trim_memory
 from .settings import (
     load_settings,
@@ -264,7 +271,7 @@ def _window_priority(w):
     return bool(w.get("disabled")), _window_minutes(w), urgency, ratio
 
 
-def _iter_flat_windows(snap):
+def _iter_flat_windows_with_ids(snap):
     groups = (snap or {}).get("groups") or {}
     multi_group = len(groups) > 1
     out = []
@@ -272,9 +279,13 @@ def _iter_flat_windows(snap):
         for wid, w in ((detail or {}).get("windows") or {}).items():
             wlabel = humanize_window_label(w.get("label") or wid)
             title = f"{gname} · {wlabel}" if multi_group and gname.casefold() != wlabel.casefold() else (gname if wlabel == "quota" else wlabel)
-            out.append((gname, title, w, str(wid)))
-    out.sort(key=lambda row: (*_window_priority(row[2]), str(row[0]), row[3], row[1]))
-    return [(gname, title, w) for gname, title, w, _ in out]
+            out.append((gname, str(wid), title, w))
+    out.sort(key=lambda row: (*_window_priority(row[3]), str(row[0]), row[1], row[2]))
+    return out
+
+
+def _iter_flat_windows(snap):
+    return [(gname, title, w) for gname, _wid, title, w in _iter_flat_windows_with_ids(snap)]
 
 
 def _meter_html(w, *, small=False):
@@ -295,8 +306,286 @@ def _meter_html(w, *, small=False):
     return f'<span class="quota-value">{e(text)}</span>'
 
 
-def _account_event(a, snap, ref_ts):
-    """One primary event, using the same snapshot and clock in both panels."""
+def _snap_obs_ts(a, snap, ref_ts):
+    fallback = a.get("last_seen") if isinstance(a, dict) else None
+    return snapshot_observed_at(snap, fallback if fallback is not None else ref_ts)
+
+
+def _window_anchor(snap, group, wid):
+    if not isinstance(snap, dict) or not group or not wid:
+        return None
+    g_obs = (snap.get("window_obs") or {}).get(group)
+    if not isinstance(g_obs, dict):
+        return None
+    anc = (g_obs.get("anchored") or {}).get(wid) if isinstance(g_obs.get("anchored"), dict) else None
+    return anc if isinstance(anc, dict) else None
+
+
+def _is_window_unstarted(snap, group, wid, w, *, provider=None, observed_at=None):
+    return _unstarted_full(
+        w, provider=provider, observed_at=observed_at, anchor=_window_anchor(snap, group, wid),
+    )
+
+
+def _latest_pool_wakes(db, a):
+    """Best-effort lookup of the latest wake action per pool for UI floating-state display."""
+    if db is None or not isinstance(a, dict) or not a.get("name"):
+        return {}
+    try:
+        gen = a.get("generation")
+        if gen:
+            rows = db.execute(
+                """SELECT DISTINCT ON (target) target, state, outcome, attempts, due_at, attempted_at, context
+                   FROM actions WHERE account=%s AND generation=%s AND kind='wake'
+                   ORDER BY target, id DESC""",
+                (a["name"], gen),
+            ).fetchall()
+        else:
+            rows = db.execute(
+                """SELECT DISTINCT ON (target) target, state, outcome, attempts, due_at, attempted_at, context
+                   FROM actions WHERE account=%s AND kind='wake'
+                   ORDER BY target, id DESC""",
+                (a["name"],),
+            ).fetchall()
+        return {r["target"]: r for r in (rows or ()) if isinstance(r, dict) and r.get("target")}
+    except Exception:
+        return {}
+
+
+def _fetch_latest_pool_wakes_map(db, rows):
+    """Batch-load the latest wake action per (account, pool) for overview/rail/cards without N+1 queries."""
+    if db is None or not rows:
+        return {}
+    names = [r["name"] for r in rows if isinstance(r, dict) and r.get("name")]
+    if not names:
+        return {}
+    gens = {r["name"]: r.get("generation") for r in rows if isinstance(r, dict) and r.get("name")}
+    try:
+        act_rows = db.execute(
+            """SELECT DISTINCT ON (account, generation, target)
+                      account, generation, target, state, outcome, attempts, due_at, attempted_at, context
+               FROM actions
+               WHERE account = ANY(%s::text[]) AND kind='wake'
+               ORDER BY account, generation, target, id DESC""",
+            (names,),
+        ).fetchall() or ()
+    except Exception:
+        return {}
+    by_acct = {}
+    for ar in act_rows:
+        if not isinstance(ar, dict):
+            continue
+        aname = ar.get("account")
+        tgt = ar.get("target")
+        if not aname or not tgt:
+            continue
+        want_gen = gens.get(aname)
+        if want_gen and ar.get("generation") and ar.get("generation") != want_gen:
+            continue
+        by_acct.setdefault(aname, {}).setdefault(tgt, ar)
+    return by_acct
+
+
+def _window_floating_episode(snap, group, wid):
+    if not isinstance(snap, dict) or not group:
+        return None
+    g_ep = (snap.get("floating_episodes") or {}).get(group)
+    if not isinstance(g_ep, dict):
+        return None
+    if isinstance(g_ep.get("start"), int) and not isinstance(g_ep.get("start"), bool):
+        return g_ep
+    item = g_ep.get(wid) if wid else None
+    return item if isinstance(item, dict) else None
+
+
+def _action_matches_window(action_row, wid):
+    """True when a pool wake action covers `wid` (or has no per-window restriction)."""
+    if not isinstance(action_row, dict):
+        return False
+    if not wid:
+        return True
+    ctx = action_row.get("context") if isinstance(action_row.get("context"), dict) else {}
+    sigs = {s for s in (ctx.get("signals") or ()) if isinstance(s, str) and s not in ("manual", "redeemed", "permission")}
+    flt = set((ctx.get("floating_windows") or {}).keys()) if isinstance(ctx.get("floating_windows"), dict) else set()
+    cov = set((ctx.get("covered_windows") or {}).keys()) if isinstance(ctx.get("covered_windows"), dict) else set()
+    w_out = set((ctx.get("window_outcomes") or {}).keys()) if isinstance(ctx.get("window_outcomes"), dict) else set()
+    explicit = sigs | flt | cov | w_out
+    return (not explicit) or (wid in explicit)
+
+
+def _action_window_outcome(action_row, wid):
+    if not isinstance(action_row, dict):
+        return ""
+    if wid:
+        ctx = action_row.get("context") if isinstance(action_row.get("context"), dict) else {}
+        w_out = ctx.get("window_outcomes")
+        if isinstance(w_out, dict) and isinstance(w_out.get(wid), str) and w_out[wid]:
+            val = w_out[wid]
+            if val == "settled":
+                return "sent"
+            if val == "retry":
+                return "unstarted_retry"
+            if val == "limit":
+                return "unstarted_limit"
+            return val
+    return action_row.get("outcome") or ""
+
+
+def _resolve_floating_wake_status(
+    latest_wake, ref_ts, *, wid=None, ep_info=None, snap=None, group=None, win_obj=None, obs_ts=None,
+):
+    """Unified per-window floating wake status resolver -> (badge_cls, badge_label, preview_text, event_text)."""
+    matched_wake = latest_wake if (isinstance(latest_wake, dict) and _action_matches_window(latest_wake, wid)) else None
+    if matched_wake is not None:
+        st = matched_wake.get("state")
+        out = matched_wake.get("outcome") or ""
+        due_at = matched_wake.get("due_at")
+        w_ctx = matched_wake.get("context") if isinstance(matched_wake.get("context"), dict) else {}
+        retry_after = w_ctx.get("retry_after")
+        wait_reason = str(w_ctx.get("wait_reason") or "")
+        wait_until = w_ctx.get("wait_until")
+        if st in ("dispatching", "observe"):
+            return "badge-info", "等待锁定", "已发送唤醒 · 等待计时锁定", "等待锁定 · 核验计时中"
+        if st == "pending":
+            has_retry = isinstance(retry_after, int) and not isinstance(retry_after, bool) and retry_after > ref_ts
+            has_due = isinstance(due_at, int) and not isinstance(due_at, bool) and due_at > ref_ts
+            has_wu = isinstance(wait_until, int) and not isinstance(wait_until, bool) and wait_until > ref_ts
+            wait_ts = max(wait_until if has_wu else 0, retry_after if has_retry else 0, due_at if has_due else 0)
+            if wait_reason == "split_brain_retry" or has_retry:
+                if wait_ts > ref_ts:
+                    return (
+                        "badge-amber",
+                        "等待补发",
+                        f"等待补发（{fmt(wait_ts)} · {fmt_rel(wait_ts, ref_ts)}）",
+                        f"等待补发 · {fmt_rel(wait_ts, ref_ts)}",
+                    )
+                return "badge-amber", "等待补发", "等待补发 · 核验新周期", "等待补发"
+            if wait_reason == "waiting_model" or (not wait_reason and out == "waiting_model"):
+                if has_due:
+                    return (
+                        "badge-amber",
+                        "等待可用模型",
+                        f"等待可用模型（{fmt(due_at)} · {fmt_rel(due_at, ref_ts)}）",
+                        f"等待可用模型 · {fmt_rel(due_at, ref_ts)}",
+                    )
+                return "badge-amber", "等待可用模型", "等待可用模型 · 暂未发送", "等待可用模型"
+            if wait_reason == "quota_blocked":
+                if has_due:
+                    return (
+                        "badge-amber",
+                        "额度受阻等待",
+                        f"同池额度受阻 · 等待额度恢复（{fmt(due_at)} · {fmt_rel(due_at, ref_ts)}）",
+                        f"额度受阻等待 · {fmt_rel(due_at, ref_ts)}",
+                    )
+                return "badge-amber", "额度受阻等待", "同池额度受阻 · 等待额度恢复", "额度受阻等待"
+            if wait_reason == "budget_limit":
+                if wait_ts > ref_ts:
+                    return (
+                        "badge-amber",
+                        "预算冷却等待",
+                        f"滚动预算冷却等待（{fmt(wait_ts)} · {fmt_rel(wait_ts, ref_ts)}）",
+                        f"预算冷却等待 · {fmt_rel(wait_ts, ref_ts)}",
+                    )
+                return "badge-amber", "预算冷却等待", "滚动预算冷却等待", "预算冷却等待"
+            if has_due:
+                return (
+                    "badge-amber",
+                    "排队等待",
+                    f"排队等待唤醒（{fmt(due_at)} · {fmt_rel(due_at, ref_ts)}）",
+                    f"排队等待 · {fmt_rel(due_at, ref_ts)}",
+                )
+            return "badge-amber", "排队唤醒", "待激活满额窗口 · 排队等待唤醒", "待唤醒 · 排队唤醒中"
+
+    if isinstance(ep_info, dict):
+        ep_wr = str(ep_info.get("wait_reason") or "")
+        ep_wu = ep_info.get("wait_until")
+        ep_has_wu = isinstance(ep_wu, int) and not isinstance(ep_wu, bool) and ep_wu > ref_ts
+        if ep_wr == "uncertain_blocked":
+            return "badge-amber", "结果待确认", "上次唤醒结果待确认 · 暂不自动重发", "结果待确认 · 暂不自动重发"
+        if ep_wr == "limit_unsettled":
+            return "badge-amber", "已达本轮上限", "已达本轮唤醒上限 · 等待远端同步或下次重置", "已达本轮上限 · 满额未计时"
+        if ep_wr == "budget_limit" and ep_has_wu:
+            return (
+                "badge-amber",
+                "预算冷却等待",
+                f"滚动预算冷却等待（{fmt(ep_wu)} · {fmt_rel(ep_wu, ref_ts)}）",
+                f"预算冷却等待 · {fmt_rel(ep_wu, ref_ts)}",
+            )
+        if ep_wr == "split_brain_retry" and ep_has_wu:
+            return (
+                "badge-amber",
+                "等待补发",
+                f"等待确认新浮空周期（{fmt(ep_wu)} · {fmt_rel(ep_wu, ref_ts)}）",
+                f"等待补发 · {fmt_rel(ep_wu, ref_ts)}",
+            )
+
+    if matched_wake is not None:
+        st = matched_wake.get("state")
+        attempts = int(matched_wake.get("attempts") or 0)
+        eff_out = _action_window_outcome(matched_wake, wid)
+        att_ts = matched_wake.get("attempted_at")
+        ep_newer = bool(
+            isinstance(ep_info, dict)
+            and isinstance(ep_info.get("start"), int) and not isinstance(ep_info.get("start"), bool)
+            and isinstance(att_ts, int) and not isinstance(att_ts, bool)
+            and ep_info["start"] > att_ts
+        )
+        if st == "done" and eff_out == "unstarted_limit" and not ep_newer:
+            return "badge-amber", "已达本轮上限", "已达本轮唤醒上限 · 等待远端同步或下次重置", "已达本轮上限 · 满额未计时"
+        closed_attempted = (
+            st == "closed"
+            and (
+                eff_out in ("sent", "uncertain", "unstarted_limit")
+                or (attempts > 0 and eff_out not in (
+                    "unstarted_retry", "failed", "invalid_model",
+                    "retry_closed", "mode_filtered", "target_removed", "disabled",
+                ))
+            )
+        )
+        if (st == "done" and eff_out == "uncertain") or closed_attempted:
+            still_blocked = True
+            if wid:
+                eff_win = win_obj
+                if eff_win is None and isinstance(snap, dict) and group:
+                    eff_win = (((snap.get("groups") or {}).get(group) or {}).get("windows") or {}).get(wid)
+                eff_anc = _window_anchor(snap, group, wid) if (isinstance(snap, dict) and group) else None
+                if isinstance(eff_win, dict) or isinstance(eff_anc, dict):
+                    eff_obs = obs_ts if obs_ts is not None else snapshot_observed_at(snap, ref_ts)
+                    w_ctx_u = matched_wake.get("context") if isinstance(matched_wake.get("context"), dict) else {}
+                    has_cov_meta = bool(
+                        w_ctx_u.get("covered_windows")
+                        or w_ctx_u.get("claimed_resets")
+                        or w_ctx_u.get("logical_resets")
+                        or w_ctx_u.get("floating_windows")
+                        or w_ctx_u.get("before")
+                    )
+                    if has_cov_meta:
+                        still_blocked = window_blocked_by_uncertain(
+                            wid, eff_win, eff_obs, [matched_wake], ep_info,
+                            is_floating=True, anchor_info=eff_anc,
+                        )
+                    elif isinstance(att_ts, int) and not isinstance(att_ts, bool) and anchor_proves_new_cycle(
+                        eff_anc, eff_win, eff_obs, att=att_ts, is_floating=True,
+                    ):
+                        still_blocked = False
+            if still_blocked:
+                return "badge-amber", "结果待确认", "上次唤醒结果待确认 · 暂不自动重发", "结果待确认 · 暂不自动重发"
+    return "badge-amber", "待激活计时", "待激活满额窗口 · 下次调度周期唤醒", "待唤醒 · 满额未计时"
+
+
+def _floating_wake_phase(
+    latest_wake, ref_ts, *, wid=None, ep_info=None, snap=None, group=None, win_obj=None, obs_ts=None,
+):
+    """Return (badge_cls, badge_label, preview_text) for a floating/unstarted renewing window."""
+    cls, lbl, preview, _ev = _resolve_floating_wake_status(
+        latest_wake, ref_ts, wid=wid, ep_info=ep_info,
+        snap=snap, group=group, win_obj=win_obj, obs_ts=obs_ts,
+    )
+    return cls, lbl, preview
+
+
+def _account_event(a, snap, ref_ts, *, latest_wakes=None):
+    """One primary event, using the same snapshot, clock, and wake-state resolver in all views."""
     if a.get("trashed_at"):
         return "badge-muted", f"回收站 · {a.get('trash_reason') or '已停任务'}"
     if a.get("status") == "unavailable":
@@ -312,26 +601,51 @@ def _account_event(a, snap, ref_ts):
         return "badge-amber", f"重置卡 {fmt_rel(min(expiring), ref_ts)}到期"
     if not a.get("enabled", True):
         return "badge-muted", "调度已暂停"
+    prov = a.get("provider")
+    obs_ts = _snap_obs_ts(a, snap, ref_ts)
     targets = _renewal_targets(a, snap)
-    monitored = [(g, w) for g, _, w in _iter_flat_windows(snap) if not w.get("disabled")]
-    windows = [w for g, w in monitored if g in targets]
-    if monitored and not windows:
+    monitored = [(g, wid, w) for g, wid, _, w in _iter_flat_windows_with_ids(snap) if not w.get("disabled")]
+    monitored_in_targets = [(g, wid, w) for g, wid, w in monitored if g in targets]
+    if monitored and not monitored_in_targets:
         return "badge-muted", "续订已关闭"
-    if any(_unstarted_full(w) for w in windows):
+    renewing_triples = [(g, wid, w) for g, wid, w in monitored_in_targets if _window_renews(a, snap, g, w, targets)]
+    unstarted_pairs = [
+        (g, wid) for g, wid, w in renewing_triples
+        if _is_window_unstarted(snap, g, wid, w, provider=prov, observed_at=obs_ts)
+    ]
+    if unstarted_pairs:
+        wakes = (
+            latest_wakes if isinstance(latest_wakes, dict)
+            else (a.get("_latest_wakes") if isinstance(a.get("_latest_wakes"), dict) else {})
+        )
+        for ug, uwid in unstarted_pairs:
+            lw = wakes.get(ug)
+            ep_u = _window_floating_episode(snap, ug, uwid)
+            cls, _lbl, _prev, ev_msg = _resolve_floating_wake_status(
+                lw, ref_ts, wid=uwid, ep_info=ep_u, snap=snap, group=ug, obs_ts=obs_ts,
+            )
+            if ev_msg != "待唤醒 · 满额未计时":
+                return cls, ev_msg
         return "badge-amber", "待唤醒 · 满额未计时"
+    windows = [w for _, _, w in monitored_in_targets]
     exhausted = [w for w in windows if _remaining(w) == 0]
     if exhausted:
         resets = [w["reset"] for w in exhausted if w.get("reset")]
         return "badge-err", f"额度耗尽 · {fmt_rel(min(resets), ref_ts)}额度刷新" if resets else "额度耗尽 · 刷新时间未知"
-    resets = [w["reset"] for w in windows if w.get("reset")]
+    resets = [
+        w["reset"] for g, wid, w in monitored_in_targets
+        if w.get("reset") and not _is_window_unstarted(snap, g, wid, w, provider=prov, observed_at=obs_ts)
+    ]
     if resets:
         future = [t for t in resets if t > ref_ts]
         return "badge-info", f"最近刷新 {fmt_short(min(future))}" if future else "刷新时间已到 · 待复查"
+    if any(_is_window_unstarted(snap, g, wid, w, provider=prov, observed_at=obs_ts) for g, wid, w in monitored_in_targets):
+        return "badge-muted", "满额未计时 · 按策略跳过"
     return "badge-muted", "额度状态未知" if windows else "等待额度快照"
 
 
-def _event_badge(a, snap, ref_ts):
-    tone, message = _account_event(a, snap, ref_ts)
+def _event_badge(a, snap, ref_ts, *, latest_wakes=None):
+    tone, message = _account_event(a, snap, ref_ts, latest_wakes=latest_wakes)
     return f'<span class="badge {tone}" title="{e(message)}">{e(message)}</span>'
 
 
@@ -412,6 +726,11 @@ def _fetch_all_accounts(db, fallback_account=None):
         rows = [dict(fallback_account, snap=fallback_account.get("snap") or {})]
     active = [r for r in rows if not r.get("trashed_at")]
     trashed = [r for r in rows if r.get("trashed_at")]
+    wakes_map = _fetch_latest_pool_wakes_map(db, active)
+    if wakes_map:
+        for r in active:
+            if isinstance(r, dict) and r.get("name") in wakes_map:
+                r["_latest_wakes"] = wakes_map[r["name"]]
     return active, trashed
 
 
@@ -513,11 +832,12 @@ def _stop_tasks_confirm_modal(a, disp, csrf, *, back="/", scope="maint", trigger
     )
 
 
-def _quota_window_summary(snap, ref_ts):
+def _quota_window_summary(snap, ref_ts, *, provider=None, observed_at=None):
     """Extract readable (short_5h_text, weekly_text) from a snapshot for confirmation modals."""
+    obs_ts = snapshot_observed_at(snap, observed_at if observed_at is not None else ref_ts)
     short_bits = []
     weekly_bits = []
-    for group, wtitle, w in _iter_flat_windows(snap):
+    for group, wid, wtitle, w in _iter_flat_windows_with_ids(snap):
         if w.get("disabled"):
             continue
         rem = _remaining(w)
@@ -528,10 +848,10 @@ def _quota_window_summary(snap, ref_ts):
         else:
             pct_txt = "未知"
         rst = w.get("reset")
-        if rst and rst > ref_ts:
-            rst_txt = f"（{fmt_short(rst)} · {fmt_rel(rst, ref_ts)}刷新）"
-        elif _unstarted_full(w):
+        if _is_window_unstarted(snap, group, wid, w, provider=provider, observed_at=obs_ts):
             rst_txt = "（满额待激活）"
+        elif rst and rst > ref_ts:
+            rst_txt = f"（{fmt_short(rst)} · {fmt_rel(rst, ref_ts)}刷新）"
         else:
             rst_txt = ""
         item = f"{pct_txt}{rst_txt}"
@@ -575,7 +895,7 @@ def _redeem_confirm_modal(
     cid_show = cid_raw or "最早到期可用卡（自动选择）"
     exp = c.get("expires")
     exp_txt = f"{fmt(exp)}（{fmt_rel(exp, ref_ts)}）" if exp else "无固定到期时间 / 未知"
-    short_txt, weekly_txt = _quota_window_summary(snap, ref_ts)
+    short_txt, weekly_txt = _quota_window_summary(snap, ref_ts, provider=prov, observed_at=_snap_obs_ts(a, snap, ref_ts))
     if prov == "claude":
         title = "确认使用限额重置"
         id_label = "权益 ID"
@@ -1178,7 +1498,7 @@ def _rail_item(r, prov, active_account, ref_ts):
     sub_line = (
         f'<div class="rail-sub"><code>{e(short_account_id(rname))}</code>'
         f'<span>{e(" · ".join(x for x in sub_badges if x))}</span></div>'
-        f'<div class="rail-event">{_event_badge(r, snap, ref_ts)}</div>'
+        f'<div class="rail-event">{_event_badge(r, snap, ref_ts, latest_wakes=r.get("_latest_wakes"))}</div>'
     )
     return (
         f'<a class="{item_cls}" href="/account?{e(urlencode({"name": rname}))}">'
@@ -1460,12 +1780,13 @@ def _account_overview_card(a, csrf, ref_ts, *, devices=None):
         elif on and kind == "both" and cur_mode != "all":
             act_bits.append(f'<span class="renewal-off">{e(MODE_TITLES[cur_mode])}</span>')
         rows = []
+        obs_ts_card = _snap_obs_ts(a, snap, ref_ts)
         for wid, w in wins:
             marker = _renewal_marker(a, snap, group, w, targets) if on else ""
             rows.append(
                 f'<div class="ac-win"><span class="lbl" title="{e(humanize_window_label(w.get("label") or wid))}">'
                 f'{e(humanize_window_label(w.get("label") or wid))}</span>{_meter_html(w, small=True)}'
-                f'<span class="reset">{fmt_reset_html(w.get("reset"), disabled=bool(w.get("disabled")), ref_ts=ref_ts, window=w, renewing=_window_renews(a, snap, group, w, targets), compact=True)}{marker}</span></div>'
+                f'<span class="reset">{fmt_reset_html(w.get("reset"), disabled=bool(w.get("disabled")), ref_ts=ref_ts, window=w, renewing=_window_renews(a, snap, group, w, targets), compact=True, provider=prov, observed_at=obs_ts_card, anchor=_window_anchor(snap, group, wid))}{marker}</span></div>'
             )
         pool_html.append(
             f'<div class="ac-pool{"" if on else " off"}">'
@@ -1551,7 +1872,7 @@ def _account_overview_card(a, csrf, ref_ts, *, devices=None):
         f'<div class="ac-sub"><div class="ac-sub-left">{prov_badge(prov)}{ws_chip}'
         f'{status_pill if show_status_pill else ""}'
         f'<span data-tip="标识 {e(short_account_id(name))} · 下次采集 {e(next_due_txt)}">采集 {e(fmt_ago(a.get("last_seen"), ref_ts))}</span></div>'
-        f'{_event_badge(a, snap, ref_ts)}</div>'
+        f'{_event_badge(a, snap, ref_ts, latest_wakes=a.get("_latest_wakes"))}</div>'
         f'{err_line}{pools_block}{foot_block}{modal_html}</div>'
     )
 
@@ -1656,9 +1977,11 @@ def _upcoming_events(db, rail_rows, ref_ts, limit=None):
             continue
         snap = r.get("snap") or {}
         disp = names.get(r["name"], r["name"])
-        for group, wtitle, w in _iter_flat_windows(snap):
+        obs_ts_up = _snap_obs_ts(r, snap, ref_ts)
+        for group, wid, wtitle, w in _iter_flat_windows_with_ids(snap):
             reset = w.get("reset")
-            if reset and ref_ts < reset <= horizon and not w.get("disabled"):
+            if (reset and ref_ts < reset <= horizon and not w.get("disabled")
+                    and not _is_window_unstarted(snap, group, wid, w, provider=r.get("provider"), observed_at=obs_ts_up)):
                 rem = _remaining(w)
                 tone = "crit" if rem == 0 else "info"
                 events.append((reset, tone, f"{wtitle} 额度刷新", disp, r["name"]))
@@ -2057,7 +2380,13 @@ def _matrix_cell(snap, group, ref_ts, targets, a=None):
         reset = w.get("reset")
         title = f"{wl} · " + (f"{fmt(reset)} 额度刷新" if reset else "刷新时间未知")
         lines.append(f'<div class="cell-line" title="{e(title)}"><span>{e(wl)}</span>{meter}{pct}</div>')
-    resets = [w.get("reset") for w in (detail.get("windows") or {}).values() if w.get("reset") and w.get("reset") > ref_ts]
+    prov_m = a.get("provider") if isinstance(a, dict) else None
+    obs_ts_m = _snap_obs_ts(a, snap, ref_ts) if isinstance(a, dict) else snapshot_observed_at(snap, ref_ts)
+    resets = [
+        w.get("reset") for wid, w in (detail.get("windows") or {}).items()
+        if w.get("reset") and w.get("reset") > ref_ts
+        and not _is_window_unstarted(snap, group, wid, w, provider=prov_m, observed_at=obs_ts_m)
+    ]
     foot = f'<small class="muted">{e(fmt_rel(min(resets), ref_ts))}刷新</small>' if resets else ""
     off = '' if group in targets else '<span class="renewal-off">已关闭</span>'
     if not off and a is not None and _weekly_only(a, snap, group):
@@ -2254,12 +2583,17 @@ def _accounts_table(rows, csrf, ref_ts, params):
         primary = account_primary_name(r, snap)
         ws_chip = workspace_badge_html(r, snap)
         _dot, status_pill = _status_badge_html(r)
-        wins = _iter_flat_windows(snap)
+        wins_with_ids = _iter_flat_windows_with_ids(snap)
         win_html = "".join(
             f'<div class="mini-line"><span class="mini-label" title="{e(t)}"><span class="mini-group">{e(t)}</span></span>{_meter_html(w, small=True)}</div>'
-            for _g, t, w in wins[:4]
+            for _g, _wid, t, w in wins_with_ids[:4]
         ) or '<span class="muted small">无快照</span>'
-        resets = [w["reset"] for _, _, w in wins if w.get("reset") and w["reset"] > ref_ts and not w.get("disabled")]
+        obs_ts_tbl = _snap_obs_ts(r, snap, ref_ts)
+        resets = [
+            w["reset"] for g, wid, _, w in wins_with_ids
+            if w.get("reset") and w["reset"] > ref_ts and not w.get("disabled")
+            and not _is_window_unstarted(snap, g, wid, w, provider=r.get("provider"), observed_at=obs_ts_tbl)
+        ]
         cnt = _available_cards(snap)[0] if r.get("provider") in CARD_PROVIDERS else None
         sel = f'<input type="checkbox" name="sel" value="{e(r["name"])}" aria-label="选择 {e(disp)}">' if can_operate else ""
         if can_operate:
@@ -2268,7 +2602,7 @@ def _accounts_table(rows, csrf, ref_ts, params):
         err_tag = f' <code title="{e(err_info["title"])}">{e(err_info["tag"])}</code>' if err_info else ""
         body_rows.append((
             sel,
-            f'<div class="ident-row">{link(r["name"], primary)}{ws_chip}</div><div class="acct-meta"><code>{e(short_account_id(r["name"]))}</code>{_event_badge(r, snap, ref_ts)}</div>',
+            f'<div class="ident-row">{link(r["name"], primary)}{ws_chip}</div><div class="acct-meta"><code>{e(short_account_id(r["name"]))}</code>{_event_badge(r, snap, ref_ts, latest_wakes=r.get("_latest_wakes"))}</div>',
             prov_badge(r["provider"]) + " " + (_plan_badge_html(r["provider"], snap) or '<span class="badge badge-outline">未识别</span>'),
             status_pill + err_tag + ("" if r.get("wake") else ' <span class="renewal-off">唤醒关</span>'),
             f'<div class="mini-bars" style="min-width:210px">{win_html}</div>',
@@ -3032,6 +3366,8 @@ def account_page(db, name, offset, csrf, devices, *, auth_badge="", principal=No
     else:
         next_kpi = kpi("下次检查", e(fmt_rel(a.get("due_at"), ref_ts) or "立即"), e(fmt(a.get("due_at"))), ico="refresh")
     ws_chip = workspace_badge_html(a, snap)
+    obs_ts_detail = _snap_obs_ts(a, snap, ref_ts)
+    latest_wakes = _latest_pool_wakes(db, a)
     display_snap = _display_snapshot(db, a, snap)
     catalog_alert = _catalog_error_callout_html(db, rail_rows, account={**a, "snap": display_snap})
     header_card = (
@@ -3041,7 +3377,7 @@ def account_page(db, name, offset, csrf, devices, *, auth_badge="", principal=No
         + '<section id="top">'
         '<div class="acct-card-head">'
         '<div class="acct-ident">'
-        f'<div class="acct-name">{prov_badge(a["provider"])} {plan_pill} {ws_chip} {status_pill} {_event_badge(a, snap, ref_ts)}</div>'
+        f'<div class="acct-name">{prov_badge(a["provider"])} {plan_pill} {ws_chip} {status_pill} {_event_badge(a, snap, ref_ts, latest_wakes=latest_wakes)}</div>'
         f'<div class="acct-meta" style="margin-top:6px"><code>{e(a["name"])}</code>'
         f'<span>运行器 {e(a["runner"])}</span>'
         + (f'<span>备注 {e(a.get("label"))}</span>' if a.get("label") else "")
@@ -3117,20 +3453,28 @@ def account_page(db, name, offset, csrf, devices, *, auth_badge="", principal=No
             head.append(qswitch(csrf, name, "pool", group, "on" if configured_on else "off", "续订",
                                 tip_text=f"开关「{group}」额度池的自动续订（窗口刷新后发送一条极简请求开始新计时）", back=back + "#quota"))
         rows = []
+        pool_latest_wake = latest_wakes.get(group)
         for wid, w in _pool_windows(snap, group):
+            win_renews = _window_renews(a, snap, group, w, renewing)
+            win_anc = _window_anchor(snap, group, wid)
+            is_unstarted_win = _is_window_unstarted(snap, group, wid, w, provider=a["provider"], observed_at=obs_ts_detail)
             if not live:
                 state_badge = '<span class="badge badge-muted">续订已关闭</span>'
-            elif not _window_renews(a, snap, group, w, renewing):
+            elif not win_renews:
                 state_badge = f'<span class="badge badge-muted">{e(_weekly_only(a, snap, group))} · 跳过此窗口</span>'
             elif w.get("disabled"):
                 state_badge = '<span class="badge badge-muted">停用</span>'
-            elif _unstarted_full(w):
-                state_badge = '<span class="badge badge-amber" data-tip="满额且尚未开始计时，下一次唤醒会启动计时">待激活计时</span>'
+            elif is_unstarted_win:
+                b_cls, b_lbl, b_tip = _floating_wake_phase(
+                    pool_latest_wake, ref_ts, wid=wid, ep_info=_window_floating_episode(snap, group, wid),
+                    snap=snap, group=group, win_obj=w, obs_ts=obs_ts_detail,
+                )
+                state_badge = f'<span class="badge {b_cls}" data-tip="{e(b_tip)}">{e(b_lbl)}</span>'
             else:
                 state_badge = ""
             rows.append(
                 f'<div class="pp-win"><span class="lbl">{e(humanize_window_label(w.get("label") or wid))}</span>{_meter_html(w)}'
-                f'<span class="reset">{fmt_reset_html(w.get("reset"), disabled=bool(w.get("disabled")), ref_ts=ref_ts, window=w, renewing=_window_renews(a, snap, group, w, renewing))}</span>'
+                f'<span class="reset">{fmt_reset_html(w.get("reset"), disabled=bool(w.get("disabled")), ref_ts=ref_ts, window=w, renewing=win_renews, provider=a["provider"], observed_at=obs_ts_detail, anchor=win_anc)}</span>'
                 + (f'<span class="state">{state_badge}</span>' if state_badge else "") + '</div>'
             )
         group_obj = display_groups.get(group)
@@ -3229,7 +3573,12 @@ def account_page(db, name, offset, csrf, devices, *, auth_badge="", principal=No
             rem = _remaining(w)
             rem_txt = f"{round(rem * 100)}%" if (rem is not None and w.get("unit") == "fraction") else (str(rem) if rem is not None else "—")
             rst = w.get("reset")
-            rst_txt = fmt(rst) if (rst and rst > ref_ts) else ("待激活" if _unstarted_full(w) else "—")
+            if _is_window_unstarted(snap, group, wid, w, provider=a["provider"], observed_at=obs_ts_detail):
+                rst_txt = "待激活"
+            elif rst and rst > ref_ts:
+                rst_txt = fmt(rst)
+            else:
+                rst_txt = "—"
             win_bits.append(f"{humanize_window_label(w.get('label') or wid)} {rem_txt}（{rst_txt}）")
         if a.get("trashed_at"):
             trigger_txt = "跳过 · 已移入回收站"
@@ -3242,13 +3591,29 @@ def account_page(db, name, offset, csrf, devices, *, auth_badge="", principal=No
         elif not configured_on:
             trigger_txt = "跳过 · 该池续订已关闭"
         else:
-            idle = unstarted_deadlines(a["provider"], gwins, a.get("last_seen") or ref_ts)
-            if idle and any(_window_renews(a, snap, group, gwins.get(k) or {}, renewing) for k in idle):
-                trigger_txt = "待激活满额窗口 · 下次调度周期唤醒"
+            unstarted_wids = [
+                wid for wid, w in _pool_windows(snap, group)
+                if not w.get("disabled")
+                and _window_renews(a, snap, group, w, renewing)
+                and _is_window_unstarted(snap, group, wid, w, provider=a["provider"], observed_at=obs_ts_detail)
+            ]
+            if unstarted_wids:
+                chosen_prev = None
+                for uwid in unstarted_wids:
+                    _, _, cand_prev = _floating_wake_phase(
+                        latest_wakes.get(group), ref_ts, wid=uwid, ep_info=_window_floating_episode(snap, group, uwid),
+                        snap=snap, group=group, obs_ts=obs_ts_detail,
+                    )
+                    if chosen_prev is None or cand_prev != "待激活满额窗口 · 下次调度周期唤醒":
+                        chosen_prev = cand_prev
+                        if cand_prev != "待激活满额窗口 · 下次调度周期唤醒":
+                            break
+                trigger_txt = chosen_prev or "待激活满额窗口 · 下次调度周期唤醒"
             else:
                 resets = [
-                    w["reset"] for _wid, w in _pool_windows(snap, group)
+                    w["reset"] for wid, w in _pool_windows(snap, group)
                     if not w.get("disabled") and w.get("reset") and w["reset"] > ref_ts
+                    and not _is_window_unstarted(snap, group, wid, w, provider=a["provider"], observed_at=obs_ts_detail)
                     and _window_renews(a, snap, group, w, renewing)
                 ]
                 if resets:

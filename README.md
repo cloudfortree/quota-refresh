@@ -6,7 +6,7 @@
 
 Self-hosted subscription quota scheduler & unified web console for Codex, Antigravity, and Claude
 
-[![Version](https://img.shields.io/badge/version-1.0.0-0ea5e9.svg)](https://github.com/cloudfortree/quota-refresh/releases/tag/v1.0.0)
+[![Version](https://img.shields.io/badge/version-1.1.0-0ea5e9.svg)](https://github.com/cloudfortree/quota-refresh/releases/tag/v1.1.0)
 [![License: GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-2563eb.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776ab.svg)](#supported-environments)
 [![PostgreSQL 18](https://img.shields.io/badge/postgresql-18-336791.svg)](#supported-environments)
@@ -55,14 +55,15 @@ flowchart LR
 
 ### ⚡ Smart Quota Scheduling & Minimal Wake-Up
 - **Multi-window auto-refresh**: Reads each provider's actual 5-hour and weekly windows (including weekly-only subscriptions). When multiple windows in the same pool are ready, sends one minimal read-only prompt (`Output OK only` by default; `Reply OK only` / `Reply 1` optional) and verifies timer progression per window.
+- **Floating unstarted & anti-flap hardening**: Detects unstarted floating `now + duration` placeholders on both Antigravity and Codex using independent quota observation timestamps (`observed_at`), handles bidirectional `±6 s` clock jitter and split-brain replica rollbacks with per-window anchors, enforces a rolling 30-minute automatic floating wake cap, and surfaces consistent per-window wait states across all console views.
 - **Per-pool granular controls**: Toggle auto-refresh independently for each quota pool, choose `5h + Weekly` or `Weekly only` on dual-window pools, or apply scheduling presets in bulk from Settings.
 - **Catalog, pricing & lifecycle selection**: Syncs available models, official pricing tables, and deprecation notices across OpenAI, Google Gemini, Anthropic Claude, Google Cloud Model Garden, and Antigravity—skipping deprecated/retiring models and picking the lowest-cost comparable text model at minimal reasoning effort.
 
 ### 🎯 Reset Cards, Early Resets & Model Probes
 - **Codex reset cards (Plan A)**: Defaults to a 300 s pre-expiry fallback. With smart early redemption enabled, an exhausted 5-hour or weekly pool whose natural reset is later than card expiry can redeem the earliest-expiring card early, with idempotent replay via persisted request UUIDs.
 - **Claude limit resets**: Queries official `/api/oauth/usage` and invokes `reset_rate_limits` only when `usable_now` and `next_grant_id` match (supporting blocked-past-expiry, pre-expiry fallback, and optional smart early use with idempotent request IDs).
-- **Cross-account early reset detection**: Configurable polling baseline (default `600 s`), floor (`60 s`), and proportional acceleration ratios (`[0.25, 0.5]`). Attributes workspace vs. global reset rollouts using official window timestamps, card `grantedAt` conservation, plan tags, and live `loadCodeAssist` checks with low single-clock polling overhead.
-- **Built-in model probes & fingerprinting**: Optional scheduled reasoning checks and model fingerprinting powered by [dubias](https://github.com/Ikaleio/dubias) (disabled by default), with history retention and side-by-side result inspection.
+- **Cross-account early reset detection**: Configurable polling baseline (default `600 s`), floor (`60 s`), and proportional acceleration ratios (`[0.25, 0.5]`). Attributes workspace vs. global reset rollouts—including full-quota active timers and in-place `catching_up` cross-workspace upgrades—using official window timestamps, card `grantedAt` conservation, plan tags, and live `loadCodeAssist` checks with post-commit alert delivery.
+- **Built-in model probes & fingerprinting**: Optional scheduled reasoning checks, an ultra-short `dingdongji` wake/probe preset with strict keyword gating, and model fingerprinting powered by [dubias](https://github.com/Ikaleio/dubias) (disabled by default), with history retention and side-by-side result inspection.
 
 ### 🔐 Security-First Self-Hosting
 - **Dual access model**: Loopback-only SSH tunnel console by default (`127.0.0.1:8765`, signed one-time tickets, 12 h idle / 7 d max cookie). Optional public HTTPS listener enforces `scrypt` passwords, mandatory offline RFC 6238 TOTP (`QR_PUBLIC_REQUIRE_TOTP=1`, two-step bootstrap confirmation), RBAC (`admin` / `operator` / `viewer`), and persistent rate limiting—compatible with built-in TLS, Caddy, and Cloudflare Tunnel.

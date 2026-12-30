@@ -177,7 +177,10 @@ class WindowTests(unittest.TestCase):
         self.assertTrue(is_floating_unstarted("antigravity", {"label": "5h", "minutes": None, "unit": "fraction", "remaining": 1.0, "reset": 19000, "disabled": False}, 1002))
         self.assertFalse(is_floating_unstarted("antigravity", {"label": "5h", "minutes": None, "unit": "fraction", "remaining": 0.9995, "reset": 19000, "disabled": False}, 1002))
         self.assertFalse(is_floating_unstarted("antigravity", {"label": "5h", "minutes": None, "unit": "fraction", "remaining": 1.0, "reset": 19000, "disabled": False}, 1060))
-        self.assertFalse(is_floating_unstarted("codex", {"label": "300 min", "minutes": 300, "unit": "fraction", "remaining": 1.0, "reset": 19000, "disabled": False}, 1002))
+        self.assertTrue(is_floating_unstarted("codex", {"label": "300 min", "minutes": 300, "unit": "fraction", "remaining": 1.0, "reset": 19000, "disabled": False}, 1002))
+        self.assertFalse(is_floating_unstarted("codex", {"label": "300 min", "minutes": 300, "unit": "fraction", "remaining": 0.99, "reset": 19000, "disabled": False}, 1002))
+        self.assertFalse(is_floating_unstarted("codex", {"label": "300 min", "minutes": 300, "unit": "fraction", "remaining": 1.0, "reset": 19000, "disabled": False}, 1060))
+        self.assertFalse(is_floating_unstarted("claude", {"label": "300 min", "minutes": 300, "unit": "fraction", "remaining": 1.0, "reset": 19000, "disabled": False}, 1002))
 
         # Default 10m base (600s), 1m floor (60s), clean [0.25, 0.5] tiers -> 150s -> 300s -> 600s
         self.assertEqual(
@@ -221,7 +224,8 @@ class WindowTests(unittest.TestCase):
         before = {"short": window(1, 19000)}
         after = {"short": window(1, 19057)}
         self.assertEqual(window_evidence(before, after, 1057, provider="antigravity")["short"]["observation"], "floating")
-        self.assertEqual(window_evidence(before, after, 1057, provider="codex")["short"]["observation"], "advanced")
+        self.assertEqual(window_evidence(before, after, 1057, provider="codex")["short"]["observation"], "floating")
+        self.assertEqual(window_evidence(before, after, 1057, provider="claude")["short"]["observation"], "advanced")
         prev = {"allowed": False, "groups": {
             "quota": {"blocked": True, "blocked_until": 1000, "windows": {"long": window(.4, 20000)}},
             "other": {"blocked": False, "windows": {"long": window(.7, 30000)}},
@@ -367,6 +371,7 @@ class BoundaryKeyTests(unittest.TestCase):
             name = "boundary-check"
             self.assertTrue(claim_window_reset(db, name, "check", "group", "short", 100))
             self.assertFalse(claim_window_reset(db, name, "check", "group", "short", 100))
+            self.assertFalse(claim_window_reset(db, name, "check", "group", "short", 102))
             self.assertTrue(claim_window_reset(db, name, "check", "group", "week", 100))
             self.assertTrue(claim_window_reset(db, name, "check", "group", "short", 18100))
             self.assertTrue(claim_window_reset(db, name, "check", "another-group", "short", 100))
@@ -1182,7 +1187,7 @@ class BoundaryKeyTests(unittest.TestCase):
                 after_r = db_mod.one(db, "SELECT generation, error FROM pg_temp.accounts WHERE name=%s", (canon_r,))
                 self.assertEqual((after_r["generation"], after_r["error"]), ("codex:rotated", "keep-me"))
 
-            # 9. R3-P1-1: real PG manual_check -> poll compares against pre-manual_check snapshot (id < sid), not self.
+            # 9. real PG manual_check -> poll compares against pre-manual_check snapshot (id < sid), not self.
             db.execute("INSERT INTO pg_temp.accounts(name,provider,runner,status,enabled,wake,redeem,generation,identity) VALUES('pg_mc','codex','r1','ready',TRUE,TRUE,FALSE,'g1','{\"user\":\"um\",\"workspace\":\"wm\"}'::jsonb)")
             s1_data = {"allowed": True, "cards": [], "card_details": True, "card_count": 0, "identity": {"user": "um", "workspace": "wm"}, "groups": {"codex": {"blocked": False, "windows": {"primary": {"remaining": 0.0, "unit": "fraction", "reset": at - 10, "disabled": False}}}}, "models": []}
             s2_data = {"allowed": True, "cards": [], "card_details": True, "card_count": 0, "identity": {"user": "um", "workspace": "wm"}, "groups": {"codex": {"blocked": False, "windows": {"primary": {"remaining": 1.0, "unit": "fraction", "reset": at + 18000, "disabled": False}}}}, "models": []}
@@ -1207,7 +1212,7 @@ class BoundaryKeyTests(unittest.TestCase):
             self.assertEqual(merged_ctx["usage"], {"input_tokens": 90, "output_tokens": 2})
             self.assertIn("primary", merged_ctx["signals"])
 
-            # 11. R6-P2-1: real PG queue_cards / queue_claude_grants reopen closed non-consuming actions without clearing outcome.
+            # 11. real PG queue_cards / queue_claude_grants reopen closed non-consuming actions without clearing outcome.
             old_uuid = uuid.uuid4()
             exp_ts = at + 7200
             db.execute(
@@ -1245,7 +1250,7 @@ class BoundaryKeyTests(unittest.TestCase):
             re_cl = db_mod.one(db, "SELECT state, outcome, due_at FROM pg_temp.actions WHERE account='pg_cl' AND event_key='claude:gr1:1'")
             self.assertEqual((re_cl["state"], re_cl["outcome"], re_cl["due_at"]), ("pending", "cooldown", cd_due))
 
-            # 12. P2-N2 & P2-R5: real PG queue_unstarted_windows 9-arg SQL & Claude generation redeem migration.
+            # 12. real PG queue_unstarted_windows 9-arg SQL & Claude generation redeem migration.
             db.execute(
                 """INSERT INTO pg_temp.actions(account,generation,kind,target,event_key,request_id,state,outcome,attempts,attempted_at,due_at,created_at,context)
                    VALUES('pg_mc','g1','wake','codex','wk-inv',%s,'done','invalid_model',1,%s,%s,%s,'{"model":"bad-m"}'::jsonb)""",
@@ -1276,7 +1281,7 @@ class BoundaryKeyTests(unittest.TestCase):
             db_mod.transition_account_generation(db, "pg_cl", "claude", "cg1", "cg2", pinned=cl_ident, who=cl_ident)
             mig_cl = db_mod.one(db, "SELECT generation, state, outcome, request_id FROM pg_temp.actions WHERE account='pg_cl' AND event_key='claude:gr2:1'")
             self.assertEqual((mig_cl["generation"], mig_cl["state"], mig_cl["outcome"], str(mig_cl["request_id"])), ("cg2", "dispatching", "uncertain", str(cl_req)))
-            # 13. P1-1: real PG _load_covered_pending jsonb key lookup SQL.
+            # 13. real PG _load_covered_pending jsonb key lookup SQL.
             db.execute(
                 """INSERT INTO pg_temp.actions(account,generation,kind,target,event_key,request_id,state,outcome,attempts,attempted_at,due_at,created_at,context)
                    VALUES('pg_mc','g1','wake','codex','wk-cov',%s,'done','uncertain',1,%s,%s,%s,'{"covered_pending":{"primary":19305}}'::jsonb)""",
@@ -1286,7 +1291,7 @@ class BoundaryKeyTests(unittest.TestCase):
             loaded_cov = cyc_un._load_covered_pending([{"codex": {"pending_advance": {"primary": {"new_reset": 19305, "since": at}}}}])
             self.assertEqual(loaded_cov, {"codex": {"primary": [19305]}})
 
-            # 14. Astra R4 P1-01 & P2-01: real PG closed-wake done_n counting and Claude incomplete/paused grant preservation.
+            # 14. real PG closed-wake done_n counting and Claude incomplete/paused grant preservation.
             for idx, (outcome, attempts, att_at, expect_pending) in enumerate((
                 ("sent", 1, at - 60, 0),
                 ("uncertain", 1, at - 60, 0),
@@ -1339,6 +1344,187 @@ class BoundaryKeyTests(unittest.TestCase):
             )
             gr3_done = db_mod.one(db, "SELECT state, outcome FROM pg_temp.actions WHERE account='pg_cl' AND event_key='claude:gr3:2'")
             self.assertEqual((gr3_done["state"], gr3_done["outcome"]), ("done", "observed_redeemed"))
+
+            # 15. PG contracts: DB-filtered rolling budget & pool history (>64 unrelated wakes),
+            #     unattempted window_resets release, batch latest wakes, and nested on_commit ownership.
+            db.execute("DELETE FROM pg_temp.actions WHERE account='pg_mc' AND kind='wake'")
+            db.execute("DELETE FROM pg_temp.window_resets WHERE account='pg_mc'")
+            for idx, ts_f in enumerate((at - 1000, at - 950, at - 900)):
+                db.execute(
+                    """INSERT INTO pg_temp.actions(account,generation,kind,target,event_key,request_id,state,outcome,attempts,attempted_at,due_at,created_at,context)
+                       VALUES('pg_mc','g1','wake','codex',%s,%s,'done','sent',1,%s,%s,%s,%s)""",
+                    (f"r3-flt-{idx}", uuid.uuid4(), ts_f, ts_f, ts_f, _Jsonb({"signals": ["primary"], "floating_windows": {"primary": ts_f + 18000}})),
+                )
+            for idx in range(66):
+                ts_o = at - 800 + idx * 10
+                db.execute(
+                    """INSERT INTO pg_temp.actions(account,generation,kind,target,event_key,request_id,state,outcome,attempts,attempted_at,due_at,created_at,context)
+                       VALUES('pg_mc','g1','wake','codex',%s,%s,'done','sent',1,%s,%s,%s,'{"signals":["primary"]}'::jsonb)""",
+                    (f"r3-ord-{idx}", uuid.uuid4(), ts_o, ts_o, ts_o),
+                )
+            cyc_r3 = engine.Cycle.__new__(engine.Cycle)
+            cyc_r3.db, cyc_r3.name, cyc_r3.gen = db, "pg_mc", "g1"
+            self.assertEqual(len(cyc_r3._rolling_floating_wakes("codex", at)), 3)
+            self.assertGreaterEqual(len(cyc_r3._pool_wake_history("codex", at - 1800)), 3)
+            # release_unattempted_window_resets deletes claim owned solely by attempts=0 closed action.
+            db_mod.claim_window_reset(db, "pg_mc", "g1", "codex", "primary", at - 50)
+            rel_id = db_mod.one(
+                db,
+                """INSERT INTO pg_temp.actions(account,generation,kind,target,event_key,request_id,state,outcome,attempts,due_at,created_at,context)
+                   VALUES('pg_mc','g1','wake','codex','r3-rel',%s,'closed','mode_filtered',0,%s,%s,%s) RETURNING id""",
+                (uuid.uuid4(), at, at, _Jsonb({"signals": ["primary"], "claimed_resets": {"primary": at - 50}})),
+            )["id"]
+            released_n = db_mod.release_unattempted_window_resets(
+                db, [{"id": rel_id, "account": "pg_mc", "generation": "g1", "kind": "wake", "target": "codex",
+                      "attempts": 0, "context": {"claimed_resets": {"primary": at - 50}}}],
+            )
+            self.assertEqual(released_n, 1)
+            self.assertFalse(db_mod.window_reset_claimed(db, "pg_mc", "g1", "codex", "primary", at - 50))
+            # Batch latest wakes query executes cleanly in PG.
+            from quota_refresh import console as console_mod
+            wmap_pg = console_mod._fetch_latest_pool_wakes_map(db, [{"name": "pg_mc", "generation": "g1"}])
+            self.assertIn("codex", wmap_pg.get("pg_mc") or {})
+            # Nested savepoint rollback inside enclosing PG transaction suppresses on_commit hook.
+            pg_hooks = []
+            try:
+                with db.transaction():
+                    db_mod.on_commit(db, lambda: pg_hooks.append("inner_aborted"))
+                    raise RuntimeError("abort inner pg savepoint")
+            except RuntimeError:
+                pass
+            self.assertEqual(pg_hooks, [])
+
+            # 16. PG integration contracts:
+            #     Each sub-case uses its own isolated account & generation (`pg_r4_1..4`) so
+            #     `one_pending_wake` partial unique index and claimed_resets never bleed across cases.
+            for r4_acct, r4_gen in (("pg_r4_1", "g1"), ("pg_r4_2", "g2"), ("pg_r4_3", "g3"), ("pg_r4_4", "g4")):
+                db.execute(
+                    """INSERT INTO pg_temp.accounts(name,provider,runner,generation,status,enabled)
+                       VALUES(%s,'codex','verify-r4',%s,'ready',true) ON CONFLICT(name) DO NOTHING""",
+                    (r4_acct, r4_gen),
+                )
+
+            #     (a) Previous cycle successful floating wake before_reset == current claimed_resets does NOT block release.
+            prev_cycle_ts = at - 18000
+            cur_boundary = at
+            db.execute(
+                """INSERT INTO pg_temp.actions(account,generation,kind,target,event_key,request_id,state,outcome,attempts,attempted_at,due_at,created_at,context)
+                   VALUES('pg_r4_1','g1','wake','codex','r4-prev-cycle',%s,'done','sent',1,%s,%s,%s,%s)""",
+                (uuid.uuid4(), prev_cycle_ts, prev_cycle_ts, prev_cycle_ts, _Jsonb({
+                    "signals": ["primary"],
+                    "floating_windows": {"primary": cur_boundary},
+                    "covered_windows": {"primary": {"before_reset": cur_boundary, "dur": 18000, "floating": True}},
+                })),
+            )
+            # Also insert a malformed-JSONB sibling row to verify SQL CASE hardening never raises cast errors in PG.
+            db.execute(
+                """INSERT INTO pg_temp.actions(account,generation,kind,target,event_key,request_id,state,outcome,attempts,attempted_at,due_at,created_at,context)
+                   VALUES('pg_r4_1','g1','wake','codex','r4-legacy-shape',%s,'done','sent',1,%s,%s,%s,%s)""",
+                (uuid.uuid4(), prev_cycle_ts - 500, prev_cycle_ts - 500, prev_cycle_ts - 500, _Jsonb({
+                    "signals": ["primary"],
+                    "claimed_resets": {"primary": "bad_str"},
+                    "covered_windows": {"primary": {"before_reset": "not_int", "floating": "nope"}},
+                })),
+            )
+            db_mod.claim_window_reset(db, "pg_r4_1", "g1", "codex", "primary", cur_boundary)
+            r4_cur_id = db_mod.one(
+                db,
+                """INSERT INTO pg_temp.actions(account,generation,kind,target,event_key,request_id,state,outcome,attempts,due_at,created_at,context)
+                   VALUES('pg_r4_1','g1','wake','codex','r4-cur-cycle',%s,'closed','mode_filtered',0,%s,%s,%s) RETURNING id""",
+                (uuid.uuid4(), at, at, _Jsonb({"signals": ["primary"], "claimed_resets": {"primary": [cur_boundary]}})),
+            )["id"]
+            self.assertEqual(
+                db_mod.release_unattempted_window_resets(
+                    db, [{"id": r4_cur_id, "account": "pg_r4_1", "generation": "g1", "kind": "wake", "target": "codex",
+                          "attempts": 0, "context": {"claimed_resets": {"primary": [cur_boundary]}}}],
+                ),
+                1,
+            )
+            self.assertFalse(db_mod.window_reset_claimed(db, "pg_r4_1", "g1", "codex", "primary", cur_boundary))
+
+            #     (b) Multi-window partial cancel + multi-cycle accumulated claimed_resets list via real _narrow_unattempted_wake().
+            b1, b2, b_sec = at - 18000, at, at - 100
+            db_mod.claim_window_reset(db, "pg_r4_2", "g2", "codex", "primary", b1)
+            db_mod.claim_window_reset(db, "pg_r4_2", "g2", "codex", "primary", b2)
+            db_mod.claim_window_reset(db, "pg_r4_2", "g2", "codex", "secondary", b_sec)
+            r4_multi_row = db_mod.one(
+                db,
+                """INSERT INTO pg_temp.actions(account,generation,kind,target,event_key,request_id,state,outcome,attempts,due_at,created_at,context)
+                   VALUES('pg_r4_2','g2','wake','codex','r4-multi-cycle',%s,'pending',NULL,0,%s,%s,%s) RETURNING *""",
+                (uuid.uuid4(), at, at, _Jsonb({"signals": ["primary", "secondary"], "claimed_resets": {"primary": [b2, b1], "secondary": [b_sec]}})),
+            )
+            narrowed_ctx = dict(r4_multi_row["context"], signals=["secondary"])
+            engine._narrow_unattempted_wake(db, dict(r4_multi_row), narrowed_ctx, {"primary"})
+            self.assertFalse(db_mod.window_reset_claimed(db, "pg_r4_2", "g2", "codex", "primary", b1))
+            self.assertFalse(db_mod.window_reset_claimed(db, "pg_r4_2", "g2", "codex", "primary", b2))
+            self.assertTrue(db_mod.window_reset_claimed(db, "pg_r4_2", "g2", "codex", "secondary", b_sec))
+            persisted_multi = db_mod.one(db, "SELECT state, context FROM pg_temp.actions WHERE id=%s", (r4_multi_row["id"],))
+            self.assertEqual(persisted_multi["state"], "pending")
+            self.assertEqual(persisted_multi["context"]["signals"], ["secondary"])
+            self.assertEqual(persisted_multi["context"]["claimed_resets"], {"secondary": [b_sec]})
+            # Legacy scalar claimed_resets on an unrelated active wake also matches cleanly via SQL CASE!
+            db_mod.claim_window_reset(db, "pg_r4_2", "g2", "codex", "primary", b2)
+            db.execute(
+                """INSERT INTO pg_temp.actions(account,generation,kind,target,event_key,request_id,state,outcome,attempts,attempted_at,due_at,created_at,context)
+                   VALUES('pg_r4_2','g2','wake','codex','r4-scalar-owner',%s,'done','sent',1,%s,%s,%s,%s)""",
+                (uuid.uuid4(), at, at, at, _Jsonb({"signals": ["primary"], "claimed_resets": {"primary": b2}})),
+            )
+            r4_dup_id = db_mod.one(
+                db,
+                """INSERT INTO pg_temp.actions(account,generation,kind,target,event_key,request_id,state,outcome,attempts,due_at,created_at,context)
+                   VALUES('pg_r4_2','g2','wake','codex','r4-scalar-closed',%s,'closed','mode_filtered',0,%s,%s,%s) RETURNING id""",
+                (uuid.uuid4(), at, at, _Jsonb({"signals": ["primary"], "claimed_resets": {"primary": [b2]}})),
+            )["id"]
+            self.assertEqual(
+                db_mod.release_unattempted_window_resets(
+                    db, [{"id": r4_dup_id, "account": "pg_r4_2", "generation": "g2", "kind": "wake", "target": "codex",
+                          "attempts": 0, "context": {"claimed_resets": {"primary": [b2]}}}],
+                ),
+                0,
+            )
+            self.assertTrue(db_mod.window_reset_claimed(db, "pg_r4_2", "g2", "codex", "primary", b2))
+
+            #     (c) Real psycopg.Rollback() on inner savepoint AND outer transaction suppresses callbacks!
+            import psycopg as _pg
+            rb_inner_hooks = []
+            with db.transaction():
+                db_mod.on_commit(db, lambda: rb_inner_hooks.append("inner_rb_outer_ok"))
+                with db.transaction():
+                    db_mod.on_commit(db, lambda: rb_inner_hooks.append("inner_rb_discarded"))
+                    raise _pg.Rollback()
+            self.assertEqual(rb_inner_hooks, [])  # Outer test tx not yet committed; inner callback already discarded!
+            # Test a standalone tracked connection's outer Rollback() via a separate fresh connection!
+            rb_outer_hooks = []
+            with db_mod.connect() as db2:
+                with db2.transaction():
+                    db_mod.on_commit(db2, lambda: rb_outer_hooks.append("outer_rb_discarded"))
+                    raise _pg.Rollback()
+                self.assertEqual(rb_outer_hooks, [])
+                with db2.transaction():
+                    db_mod.on_commit(db2, lambda: rb_outer_hooks.append("outer_commit_ok"))
+                    with db2.transaction():
+                        db_mod.on_commit(db2, lambda: rb_outer_hooks.append("savepoint_rb_discarded"))
+                        raise _pg.Rollback()
+                self.assertEqual(rb_outer_hooks, ["outer_commit_ok"])
+
+            #     (d) Atomic rollback between action close and release_unattempted_window_resets on injected error.
+            b_atom = at - 30
+            db_mod.claim_window_reset(db, "pg_r4_4", "g4", "codex", "primary", b_atom)
+            atom_row = db_mod.one(
+                db,
+                """INSERT INTO pg_temp.actions(account,generation,kind,target,event_key,request_id,state,outcome,attempts,due_at,created_at,context)
+                   VALUES('pg_r4_4','g4','wake','codex','r4-atom',%s,'pending',NULL,0,%s,%s,%s) RETURNING *""",
+                (uuid.uuid4(), at, at, _Jsonb({"signals": ["primary"], "claimed_resets": {"primary": [b_atom]}})),
+            )
+            with mock.patch.object(engine, "release_unattempted_window_resets", side_effect=RuntimeError("mid-close boom")):
+                with self.assertRaises(RuntimeError):
+                    engine._close_unattempted_wake(db, dict(atom_row), "retry_closed", due_at=at)
+            # Savepoint rolled back: action MUST remain pending and claim MUST remain intact!
+            self.assertEqual(db_mod.one(db, "SELECT state FROM pg_temp.actions WHERE id=%s", (atom_row["id"],))["state"], "pending")
+            self.assertTrue(db_mod.window_reset_claimed(db, "pg_r4_4", "g4", "codex", "primary", b_atom))
+            engine._close_unattempted_wake(db, dict(atom_row), "retry_closed", due_at=at)
+            self.assertEqual(db_mod.one(db, "SELECT state, outcome FROM pg_temp.actions WHERE id=%s", (atom_row["id"],))["outcome"], "retry_closed")
+            self.assertFalse(db_mod.window_reset_claimed(db, "pg_r4_4", "g4", "codex", "primary", b_atom))
 
     def test_dual_state_worker_only_status_after_central_key_rotation_in_postgres(self):
         import subprocess

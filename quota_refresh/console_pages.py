@@ -413,9 +413,15 @@ def collect_activity(db, *, limit=100, window_hours=24, principal=None, kinds=No
     if "reset" in wanted:
         if account:
             rst_sql = """SELECT * FROM global_reset_events
-                         WHERE detected_at>=%s AND (trigger_account=%s OR verifier_account=%s)
+                         WHERE detected_at>=%s AND (
+                             trigger_account=%s
+                             OR verifier_account=%s
+                             OR detail->>'workspace_verifier_account'=%s
+                             OR detail->>'global_verifier_account'=%s
+                             OR COALESCE(detail->'settled_accounts', '[]'::jsonb) ? %s
+                         )
                          ORDER BY id DESC LIMIT %s"""
-            rst_args = (since, account, account, cap)
+            rst_args = (since, account, account, account, account, account, cap)
         else:
             rst_sql = """SELECT * FROM global_reset_events WHERE detected_at>=%s
                          ORDER BY id DESC LIMIT %s"""
@@ -423,16 +429,38 @@ def collect_activity(db, *, limit=100, window_hours=24, principal=None, kinds=No
         for r in _safe_rows(db, rst_sql, rst_args):
             if provider and r.get("provider") != provider:
                 continue
-            if account and account not in (r.get("trigger_account"), r.get("verifier_account")):
-                continue
             detail = r.get("detail") if isinstance(r.get("detail"), dict) else {}
-            settled = len(detail.get("settled_accounts") or ()) if "settled_accounts" in detail else r.get("affected_accounts")
+            settled_list = detail.get("settled_accounts") if isinstance(detail.get("settled_accounts"), list) else []
+            if account:
+                related = {
+                    r.get("trigger_account"),
+                    r.get("verifier_account"),
+                    detail.get("workspace_verifier_account"),
+                    detail.get("global_verifier_account"),
+                    *settled_list,
+                }
+                if account not in related:
+                    continue
+            settled = len(settled_list) if "settled_accounts" in detail else r.get("affected_accounts")
             outcome = r.get("outcome")
+            bits = [
+                f"已观测重置 {settled or 0}",
+                f"已安排巡检 {len(detail.get('refreshed_accounts') or [])}",
+            ]
+            ws_at = detail.get("workspace_confirmed_at")
+            ws_ver = detail.get("workspace_verifier_account")
+            gl_at = detail.get("global_confirmed_at")
+            gl_ver = detail.get("global_verifier_account")
+            if ws_at:
+                bits.append(f"工作区确认 {fmt(ws_at)}" + (f"（{ws_ver}）" if ws_ver else ""))
+            if gl_at and (ws_at or gl_ver):
+                bits.append(f"全球确认 {fmt(gl_at)}" + (f"（{gl_ver}）" if gl_ver else ""))
             items.append({
                 "at": r.get("confirmed_at") or r.get("detected_at") or 0, "kind": "reset",
-                "tone": "ok" if outcome == "confirmed_global_reset" else ("warn" if outcome == "workspace_reset_confirmed" else "info"), "account": r.get("trigger_account"),
+                "tone": "ok" if outcome == "confirmed_global_reset" else ("warn" if outcome in ("workspace_reset_confirmed", "unconfirmed_scope") else "info"),
+                "account": r.get("trigger_account"),
                 "title": f'{provider_title(r.get("provider"))} · {LABELS.get(outcome, outcome)}',
-                "detail": f"已观测重置 {settled or 0} · 已安排巡检 {len(detail.get('refreshed_accounts') or [])}",
+                "detail": " · ".join(bits),
             })
     if "job" in wanted and not account and not provider:
         for r in _safe_rows(db, "SELECT * FROM job_runs WHERE started_at>=%s ORDER BY id DESC LIMIT %s", (since, cap)):

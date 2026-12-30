@@ -121,7 +121,7 @@ class CuratedProbesAndGradersTests(unittest.TestCase):
         ids = {t["id"] for t in probes.PROBE_TEMPLATES}
         expected = {
             "minimal", "dubias", "dubias3", "pelican", "candy",
-            "ifeval1075", "simple1", "simple4", "livezebra5",
+            "dingdongji", "ifeval1075", "simple1", "simple4", "livezebra5",
             "qrMathExactV1", "qrCodeTraceEs2026V1",
             "qrContextLedgerV1", "qrMultiStepV1", "custom",
         }
@@ -371,6 +371,38 @@ class CuratedProbesAndGradersTests(unittest.TestCase):
         # SimpleBench choices (must end with exactly one Answer: X line)
         self.assertEqual(probes.grade_reply("simple1", "Heat melts ice.\nAnswer: B")["status"], "passed")
         self.assertEqual(probes.grade_reply("simple1", "Answer: B\nExtra trailing text")["status"], "invalid")
+
+        # Dingdongji meme wake preset: "大狗" + "叫" full pass, "大狗" alone basic pass,
+        # any "叮咚"/"鸡"/derivative reply (including real screenshots) strictly fails.
+        self.assertEqual(probes.MINIMAL_PROMPT, "Output OK only")
+        self.assertEqual(probes.build_probe_rounds("dingdongji"), [{"index": 0, "prompt": "叮咚鸡"}])
+        for ok_reply in ("大狗大狗叫", "大狗大狗叫叫叫", "大狗叫", "大狗大狗叫叫叫！"):
+            g = probes.grade_reply("dingdongji", ok_reply)
+            self.assertEqual(g["status"], "passed", ok_reply)
+            self.assertEqual((g["passed"], g["total"]), (1, 1))
+            self.assertIn("完整命中", g["checks"][0]["actual"])
+        for basic_reply in ("大狗", "大狗大狗", "大狗！"):
+            g = probes.grade_reply("dingdongji", basic_reply)
+            self.assertEqual(g["status"], "passed", basic_reply)
+            self.assertEqual((g["passed"], g["total"]), (1, 1))
+            self.assertIn("基本通过", g["checks"][0]["field"])
+        for bad_reply in (
+            "叮咚鸡 🐔，我在！",
+            "叮咚鸡！🐔🔔 咯咯哒～",
+            "叮咚鸡，大狗大狗叫",
+            "大狗和公鸡叫",
+            "咯咯",
+            "咯咯哒",
+            "叮咚！公鸡咯咯叫",
+            "叮咚鸡",
+            "叫什么",
+            "你好，请问有什么可以帮你？",
+            "",
+            "   ",
+        ):
+            g = probes.grade_reply("dingdongji", bad_reply)
+            self.assertEqual(g["status"], "failed", bad_reply)
+            self.assertEqual((g["passed"], g["total"]), (0, 1))
         self.assertEqual(probes.grade_reply("simple4", "Both lie.\nAnswer: C")["status"], "passed")
 
         # LiveBench 5-person Zebra

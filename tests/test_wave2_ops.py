@@ -1,4 +1,4 @@
-"""Wave 2 operations, outbound alerting, doctor upgrade, POSIX parity, backup/restore & check.sh tests.
+"""Operations, outbound alerting, doctor diagnostics, POSIX parity, backup/restore, and check.sh tests.
 
 Strictly offline: zero real network requests, zero real accounts/emails, zero quota spent.
 """
@@ -1423,7 +1423,7 @@ class D3BackupRestoreAndRollbackTests(unittest.TestCase):
         self.assertIn("--rollback", readme)
         self.assertIn("README.zh-CN.md", readme)
         self.assertIn("GPL-3.0-only", readme)
-        self.assertIn("1.0.0", readme)
+        self.assertIn("1.1.0", readme)
 
         readme_zh = (ROOT / "README.zh-CN.md").read_text(encoding="utf-8")
         self.assertIn("明文 OAuth 刷新令牌", readme_zh)
@@ -1432,7 +1432,7 @@ class D3BackupRestoreAndRollbackTests(unittest.TestCase):
         self.assertIn("--rollback", readme_zh)
         self.assertIn("README.md", readme_zh)
         self.assertIn("GPL-3.0-only", readme_zh)
-        self.assertIn("1.0.0", readme_zh)
+        self.assertIn("1.1.0", readme_zh)
 
         sh_bin = _find_posix_sh()
         if not sh_bin:
@@ -1893,7 +1893,7 @@ class Batch1AlertHardeningTests(unittest.TestCase):
         self.assertIn("[REDACTED]", detail_html)
 
 
-    # ---- P1-04: destination policy ---------------------------------------------------------
+    # ---- destination policy ---------------------------------------------------------
     def test_alert_url_policy_defaults_and_explicit_allowlists(self):
         with mock.patch.dict(os.environ, _POLICY_CLEAN_ENV):
             for ok_url in ("https://hooks.example.com/v1/abc", "https://8.8.8.8/hook", "https://[2606:4700::1111]/x"):
@@ -1962,7 +1962,7 @@ class Batch1AlertHardeningTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "回环|内网"):
                 alerts._deliver_http("https://rebind.example.com/x", {}, b"{}", channel="webhook")
 
-    # ---- P1-03: no redirects ------------------------------------------------------------------
+    # ---- no redirects ------------------------------------------------------------------
     def test_redirects_are_refused_and_reported(self):
         import urllib.error
         import urllib.request
@@ -1993,7 +1993,7 @@ class Batch1AlertHardeningTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "重定向"):
                 alerts._deliver_http("https://hooks.example.com/x", {}, b"{}", channel="webhook")
 
-    # ---- P2-02: strict JSON success fields ---------------------------------------------------
+    # ---- strict JSON success fields ---------------------------------------------------
     def test_strict_json_business_success_for_preset_channels(self):
         html = b"<html><body>Please sign in</body></html>"
         cases = {
@@ -2023,7 +2023,7 @@ class Batch1AlertHardeningTests(unittest.TestCase):
         with mock.patch.object(alerts, "_open_alert_request", return_value=_FakeHTTPResponse(200, b'{"errcode":0}')):
             self.assertTrue(alerts.notify_alert(db, "runner_offline", "runner:r1", "t", "m", now_ts=1000 + 301)["sent"])
 
-    # ---- P2-01: atomic delivery claim ----------------------------------------------------------
+    # ---- atomic delivery claim ----------------------------------------------------------
     def test_concurrent_alerts_send_once_and_stale_sender_cannot_overwrite(self):
         db = InMemoryAlertsDB({"alert_enabled": True, "alert_channel": "webhook",
                                "alert_url": "https://hooks.example.com/notify", "alert_cooldown_minutes": 30})
@@ -2066,7 +2066,7 @@ class Batch1AlertHardeningTests(unittest.TestCase):
         # Older timestamps can never claim / move the record backwards.
         self.assertIsNone(alerts.claim_alert_delivery(db, "doctor_fail", "doctor:r1", 4000, 60))
 
-    # ---- P1-02: credential follows target ----------------------------------------------------
+    # ---- credential follows target ----------------------------------------------------
     def test_changing_alert_target_or_channel_drops_stored_credentials(self):
         current = dict(settings.DEFAULTS, alert_enabled=True, alert_channel="webhook",
                        alert_url="https://old.example.com/a", alert_secret="synthetic-old-secret", alert_chat_id="-100123")
@@ -2116,7 +2116,7 @@ class Batch1AlertHardeningTests(unittest.TestCase):
         self.assertEqual(db.settings["alert_url"], "https://new.example.com/b")
         self.assertEqual(db.settings["alert_secret"], "")
 
-    # ---- P1-05 / P2-03: payload minimisation and idle sentinel wakeups -------------------------
+    # ---- payload minimisation and idle sentinel wakeups -------------------------
     def test_webhook_payload_minimised_and_sentinel_alert_wakeups(self):
         from quota_refresh import sentinel
         _url, _hdrs, body = alerts.build_channel_request(

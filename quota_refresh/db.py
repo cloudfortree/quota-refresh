@@ -27,7 +27,13 @@ from .profiles import (
     slug,
 )
 from .providers import PROVIDERS
-from .quota import codex_group_key
+from .quota import (
+    RESET_JITTER_SECONDS,
+    analyze_snapshot_transition,
+    codex_group_key,
+    is_floating_unstarted,
+    snapshot_observed_at,
+)
 
 
 DEFAULT_POLL_SECONDS = 600
@@ -85,13 +91,97 @@ def now():
     return int(time.time())
 
 
+class _TrackedConnection:
+    """Transparent DB connection wrapper tracking nested transaction depth and post-commit hooks."""
+
+    def __init__(self, conn):
+        object.__setattr__(self, "_conn", conn)
+        object.__setattr__(self, "_tx_stack", [])
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+    def __setattr__(self, name, value):
+        if name in ("_conn", "_tx_stack"):
+            object.__setattr__(self, name, value)
+        else:
+            setattr(self._conn, name, value)
+
+    def __enter__(self):
+        self._conn.__enter__()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        return self._conn.__exit__(exc_type, exc_val, exc_tb)
+
+    @property
+    def in_transaction(self):
+        if self._tx_stack:
+            return True
+        info = getattr(self._conn, "info", None)
+        status = getattr(info, "transaction_status", None)
+        return status in (2, 3)
+
+    def on_commit(self, fn):
+        """Schedule `fn()` to execute strictly after the outermost enclosing transaction commits."""
+        if self._tx_stack:
+            self._tx_stack[-1].append(fn)
+        else:
+            fn()
+
+    @contextmanager
+    def transaction(self, *args, **kwargs):
+        callbacks = []
+        self._tx_stack.append(callbacks)
+        committed = False
+        body_completed = False
+        tx_obj = None
+        try:
+            with self._conn.transaction(*args, **kwargs) as tx:
+                tx_obj = tx
+                yield tx
+                body_completed = True
+            committed = body_completed and not bool(getattr(tx_obj, "force_rollback", False))
+            if committed and tx_obj is not None:
+                tx_status = getattr(tx_obj, "status", None)
+                if tx_status is not None:
+                    status_cls = getattr(tx_obj, "Status", None)
+                    if status_cls is not None and hasattr(status_cls, "COMMITTED"):
+                        committed = tx_status == status_cls.COMMITTED
+                    else:
+                        st_name = str(getattr(tx_status, "name", tx_status)).casefold()
+                        if any(tok in st_name for tok in ("roll", "abort", "fail")):
+                            committed = False
+        finally:
+            frame = self._tx_stack.pop()
+            if committed and frame:
+                if self._tx_stack:
+                    self._tx_stack[-1].extend(frame)
+                else:
+                    for cb in frame:
+                        try:
+                            cb()
+                        except Exception:
+                            pass
+
+
+def on_commit(db, fn):
+    """Run `fn()` after the outermost enclosing transaction commits, or immediately outside a transaction."""
+    hook = getattr(db, "on_commit", None)
+    if callable(hook):
+        hook(fn)
+        return
+    fn()
+
+
 def connect():
     options = {}
     password_file = os.environ.get("QR_DB_PASSWORD_FILE")
     if password_file:
         options["password"] = Path(password_file).read_text(encoding="utf-8").rstrip("\r\n")
-    return psycopg.connect(os.environ.get("QR_DSN", "dbname=qrefresh"), connect_timeout=10,
+    conn = psycopg.connect(os.environ.get("QR_DSN", "dbname=qrefresh"), connect_timeout=10,
                            autocommit=True, row_factory=dict_row, **options)
+    return _TrackedConnection(conn) if conn is not None else conn
 
 
 def _ensure_cascade_fks(db):
@@ -140,30 +230,42 @@ def scoped_probe_groups(provider, snap, targets, wake, redeem):
     return {name: group for name, group in groups.items() if name in enabled_groups or name == card_group}
 
 
-def snapshot_summary_fields(provider, snap, at, *, targets=None, wake=True, redeem=False):
-    """Extract the same monitored pools used by the fast-path cross-account reset verifier."""
+def snapshot_probe_summary(provider, snap, at, *, targets=None, wake=True, redeem=False, observed_at=None):
+    """Extract monitored probe priority plus earliest and furthest non-floating active reset deadlines."""
     if not isinstance(snap, dict):
-        return "", None, None
+        return "", None, None, None
     plan_tag = normalize_plan_badge(provider, snap.get("plan"))
+    sample_at = snapshot_observed_at(snap, at) if observed_at is None else observed_at
     best_prio = None
     min_reset = None
+    probe_reset = None
     for group in scoped_probe_groups(provider, snap, targets, wake, redeem).values():
         b_until = group.get("blocked_until")
         if group.get("blocked") and not group.get("spend_blocked") and b_until and b_until > at + 60:
             best_prio = 0
             min_reset = b_until if min_reset is None else min(min_reset, b_until)
+            probe_reset = b_until if probe_reset is None else max(probe_reset, b_until)
         for win in (group.get("windows") or {}).values():
-            if win.get("disabled"):
+            if win.get("disabled") or is_floating_unstarted(provider, win, sample_at):
                 continue
             reset = win.get("reset")
             if not reset or reset <= at + 60:
                 continue
             min_reset = reset if min_reset is None else min(min_reset, reset)
+            probe_reset = reset if probe_reset is None else max(probe_reset, reset)
             rem = win.get("remaining")
             if rem is not None and (win.get("unit") != "fraction" or rem < 0.999999):
                 best_prio = 0
             elif best_prio is None:
                 best_prio = 1
+    return plan_tag, best_prio, min_reset, probe_reset
+
+
+def snapshot_summary_fields(provider, snap, at, *, targets=None, wake=True, redeem=False, observed_at=None):
+    """Extract the same monitored pools used by the fast-path cross-account reset verifier."""
+    plan_tag, best_prio, min_reset, _ = snapshot_probe_summary(
+        provider, snap, at, targets=targets, wake=wake, redeem=redeem, observed_at=observed_at,
+    )
     return plan_tag, best_prio, min_reset
 
 
@@ -175,6 +277,7 @@ def init(db):
         db.execute("ALTER TABLE accounts ADD COLUMN IF NOT EXISTS plan_tag text NOT NULL DEFAULT ''")
         db.execute("ALTER TABLE accounts ADD COLUMN IF NOT EXISTS probe_priority smallint")
         db.execute("ALTER TABLE accounts ADD COLUMN IF NOT EXISTS min_reset_at bigint")
+        db.execute("ALTER TABLE accounts ADD COLUMN IF NOT EXISTS probe_reset_at bigint")
         db.execute("ALTER TABLE accounts ADD COLUMN IF NOT EXISTS smart_redeem boolean NOT NULL DEFAULT false")
         db.execute("ALTER TABLE accounts ADD COLUMN IF NOT EXISTS min_poll_seconds integer NOT NULL DEFAULT 60")
         db.execute("ALTER TABLE accounts ADD COLUMN IF NOT EXISTS accel_ratio double precision NOT NULL DEFAULT 0.25")
@@ -209,6 +312,7 @@ def init(db):
         db.execute("ALTER TABLE alert_deliveries ADD COLUMN IF NOT EXISTS claim_expires_at bigint NOT NULL DEFAULT 0")
         migrate_wake_bindings(db)
         recompute_scoped_probe_fields(db)
+        backfill_probe_reset_at(db)
         migrate_cadence_10m_floor_1m(db)
         backfill_wake_models(db)
     prune_historical_snapshot_models(db)
@@ -269,25 +373,40 @@ def backfill_wake_models(db):
         )
 
 
+def _recompute_all_probe_fields(db):
+    ts = now()
+    rows = db.execute(
+        """SELECT a.name,a.provider,a.targets,a.wake,a.redeem,s.at,s.data-'models' AS snap
+           FROM accounts a JOIN snapshots s ON s.id=a.last_snapshot ORDER BY a.name FOR UPDATE OF a"""
+    ).fetchall()
+    for r in rows:
+        obs_at = snapshot_observed_at(r["snap"], r.get("at"))
+        plan_tag, prio, min_reset, probe_reset = snapshot_probe_summary(
+            r["provider"], r["snap"], ts,
+            targets=r["targets"], wake=r["wake"], redeem=r["redeem"], observed_at=obs_at,
+        )
+        db.execute(
+            "UPDATE accounts SET plan_tag=%s, probe_priority=%s, min_reset_at=%s, probe_reset_at=%s WHERE name=%s",
+            (plan_tag, prio, min_reset, probe_reset, r["name"]),
+        )
+
+
 def recompute_scoped_probe_fields(db):
     first = db.execute(
         "INSERT INTO applied_migrations(name) VALUES ('account-probe-scoped-targets-v2') ON CONFLICT DO NOTHING RETURNING name"
     ).fetchone()
     if not first:
         return
-    ts = now()
-    rows = db.execute(
-        """SELECT a.name,a.provider,a.targets,a.wake,a.redeem,s.data-'models' AS snap
-           FROM accounts a JOIN snapshots s ON s.id=a.last_snapshot ORDER BY a.name FOR UPDATE OF a"""
-    ).fetchall()
-    for r in rows:
-        plan_tag, prio, min_reset = snapshot_summary_fields(
-            r["provider"], r["snap"], ts, targets=r["targets"], wake=r["wake"], redeem=r["redeem"]
-        )
-        db.execute(
-            "UPDATE accounts SET plan_tag=%s, probe_priority=%s, min_reset_at=%s WHERE name=%s",
-            (plan_tag, prio, min_reset, r["name"]),
-        )
+    _recompute_all_probe_fields(db)
+
+
+def backfill_probe_reset_at(db):
+    first = db.execute(
+        "INSERT INTO applied_migrations(name) VALUES ('account-probe-max-reset-v1') ON CONFLICT DO NOTHING RETURNING name"
+    ).fetchone()
+    if not first:
+        return
+    _recompute_all_probe_fields(db)
 
 
 def prune_historical_snapshot_models(db):
@@ -590,6 +709,12 @@ def reconcile_account_identity_key(db, name, *, explicit_identity=None, explicit
                         if book is not None:
                             attach_prices(row["provider"], snap_copy, book)
                         at = now()
+                        if not snap_copy.get("window_obs"):
+                            _, init_obs, _ = analyze_snapshot_transition(
+                                {}, snap_copy, at, at, provider=row["provider"],
+                            )
+                            if init_obs:
+                                snap_copy["window_obs"] = init_obs
                         old_sid = current_target.get("last_snapshot")
                         inserted = one(
                             db,
@@ -598,23 +723,24 @@ def reconcile_account_identity_key(db, name, *, explicit_identity=None, explicit
                             (target, gen or None, at, Jsonb(snap_copy)),
                         )
                         sid = inserted["id"] if inserted else old_sid
-                        plan_tag, prio, min_reset = snapshot_summary_fields(
+                        plan_tag, prio, min_reset, probe_reset = snapshot_probe_summary(
                             row["provider"], snap_copy, at,
                             targets=current_target.get("targets"), wake=current_target.get("wake", True),
                             redeem=current_target.get("redeem", False),
+                            observed_at=snapshot_observed_at(snap_copy, at),
                         )
                         if is_paused:
                             prio = None
                         db.execute(
                             """UPDATE accounts SET label=%s, generation=COALESCE(%s, generation),
                                identity=COALESCE(NULLIF(%s::jsonb, '{}'::jsonb), identity),
-                               plan_tag=%s, probe_priority=%s, min_reset_at=%s,
+                               plan_tag=%s, probe_priority=%s, min_reset_at=%s, probe_reset_at=%s,
                                last_snapshot=COALESCE(%s, last_snapshot), last_seen=%s,
                                enabled=%s, trashed_at=%s, trash_reason=%s, due_at=%s, check_only=FALSE,
                                status=%s, error=CASE WHEN %s::bigint IS NULL THEN NULL ELSE error END,
                                failures=CASE WHEN %s::bigint IS NULL THEN 0 ELSE failures END
                                WHERE name=%s""",
-                            (merged_label, gen or None, Jsonb(ident or {}), plan_tag, prio, min_reset, sid, at,
+                            (merged_label, gen or None, Jsonb(ident or {}), plan_tag, prio, min_reset, probe_reset, sid, at,
                              keep_enabled, keep_trashed_at, keep_trash_reason, next_due,
                              next_status, keep_trashed_at, keep_trashed_at, target),
                         )
@@ -821,11 +947,138 @@ def next_due_delay(db, runner, at, max_sleep=60.0):
     return max(0.0, min(float(max_sleep), float(row["due"] - at)))
 
 
-def claim_window_reset(db, account, generation, pool, window_id, reset_at):
+def window_reset_claimed(db, account, generation, pool, window_id, reset_at, *, jitter=RESET_JITTER_SECONDS):
+    j = max(0, int(jitter or 0))
+    row = one(
+        db,
+        """SELECT 1 AS ok FROM window_resets
+           WHERE account=%s AND generation=%s AND pool=%s AND window_id=%s
+             AND reset_at BETWEEN %s AND %s LIMIT 1""",
+        (account, generation, pool, window_id, int(reset_at) - j, int(reset_at) + j),
+    )
+    return row is not None
+
+
+def claim_window_reset(db, account, generation, pool, window_id, reset_at, *, jitter=RESET_JITTER_SECONDS):
+    if jitter and int(jitter) > 0 and window_reset_claimed(
+        db, account, generation, pool, window_id, reset_at, jitter=jitter,
+    ):
+        return False
     row = one(db, """INSERT INTO window_resets(account,generation,pool,window_id,reset_at)
               VALUES(%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING reset_at""",
               (account, generation, pool, window_id, reset_at))
     return row is not None
+
+
+def normalize_claimed_resets(raw):
+    """Normalize context['claimed_resets'] supporting both legacy int scalars and deduplicated ascending int lists."""
+    if not isinstance(raw, dict):
+        return {}
+    out = {}
+    for k, v in raw.items():
+        if not isinstance(k, str) or not k:
+            continue
+        vals = v if isinstance(v, (list, tuple)) else (v,)
+        cleaned = sorted({
+            item for item in vals
+            if isinstance(item, int) and not isinstance(item, bool) and item > 0
+        })
+        if cleaned:
+            out[k] = cleaned
+    return out
+
+
+def merge_claimed_resets(existing, additions, *, allowed_keys=None):
+    """Merge new window reset claims into existing per-window claim lists in deduplicated ascending order."""
+    merged = normalize_claimed_resets(existing)
+    for ck, vals in normalize_claimed_resets(additions).items():
+        if allowed_keys is not None and ck not in allowed_keys:
+            continue
+        merged[ck] = sorted(set(merged.get(ck) or ()) | set(vals))
+    return merged
+
+
+def release_unattempted_window_resets(db, action_rows, *, only_signals=None):
+    """Release window_resets claims owned solely by unattempted (attempts=0) closed/narrowed wake actions."""
+    released = 0
+    for act in action_rows or ():
+        if not isinstance(act, dict):
+            continue
+        if act.get("kind", "wake") != "wake" or (act.get("attempts") or 0) > 0:
+            continue
+        ctx = act.get("context") if isinstance(act.get("context"), dict) else {}
+        claimed = normalize_claimed_resets(ctx.get("claimed_resets"))
+        if not claimed:
+            continue
+        acct = act.get("account")
+        gen = act.get("generation")
+        pool = act.get("target")
+        act_id = int(act.get("id") or 0)
+        if not (acct and gen and pool):
+            continue
+        for wkey, raw_list in claimed.items():
+            if only_signals is not None and wkey not in only_signals:
+                continue
+            for raw_rst in raw_list:
+                lo = raw_rst - RESET_JITTER_SECONDS
+                hi = raw_rst + RESET_JITTER_SECONDS
+                other = one(
+                    db,
+                    """SELECT 1 AS ok FROM actions
+                       WHERE account=%s AND generation=%s AND kind='wake' AND target=%s AND id<>%s
+                         AND (
+                             state IN ('pending','dispatching','observe')
+                             OR (state = 'done' AND COALESCE(outcome,'') NOT IN ('failed','invalid_model'))
+                             OR (state = 'closed' AND (
+                                 outcome IN ('sent','uncertain','unstarted_limit')
+                                 OR (COALESCE(attempts, 0) > 0
+                                     AND COALESCE(outcome,'') NOT IN (
+                                         'failed','invalid_model','retry_closed','mode_filtered','target_removed','disabled'
+                                     ))
+                             ))
+                         )
+                         AND (
+                             (context->'claimed_resets' ? %s AND EXISTS (
+                                 SELECT 1
+                                 FROM jsonb_array_elements_text(
+                                     CASE jsonb_typeof(context->'claimed_resets'->%s)
+                                         WHEN 'array' THEN context->'claimed_resets'->%s
+                                         WHEN 'number' THEN jsonb_build_array(context->'claimed_resets'->%s)
+                                         ELSE '[]'::jsonb
+                                     END
+                                 ) AS elem(val)
+                                 WHERE (CASE WHEN elem.val ~ '^[0-9]+$' THEN elem.val::bigint END) BETWEEN %s AND %s
+                             ))
+                             OR (
+                                 COALESCE(context->'claimed_resets', '{}'::jsonb) = '{}'::jsonb
+                                 AND context->'covered_windows' ? %s
+                                 AND (CASE WHEN jsonb_typeof(context->'covered_windows'->%s->'floating') = 'boolean'
+                                           THEN (context->'covered_windows'->%s->>'floating')::boolean
+                                           ELSE FALSE END) = FALSE
+                                 AND (CASE WHEN (context->'covered_windows'->%s->>'before_reset') ~ '^[0-9]+$'
+                                           THEN (context->'covered_windows'->%s->>'before_reset')::bigint END)
+                                     BETWEEN %s AND %s
+                                 AND (CASE WHEN (context->'covered_windows'->%s->>'before_reset') ~ '^[0-9]+$'
+                                           THEN (context->'covered_windows'->%s->>'before_reset')::bigint END)
+                                     <= GREATEST(created_at, COALESCE(attempted_at, created_at)) + %s
+                             )
+                         )
+                       LIMIT 1""",
+                    (
+                        acct, gen, pool, act_id,
+                        wkey, wkey, wkey, wkey, lo, hi,
+                        wkey, wkey, wkey, wkey, wkey, lo, hi, wkey, wkey, RESET_JITTER_SECONDS,
+                    ),
+                )
+                if other is not None:
+                    continue
+                db.execute(
+                    """DELETE FROM window_resets
+                       WHERE account=%s AND generation=%s AND pool=%s AND window_id=%s AND reset_at=%s""",
+                    (acct, gen, pool, wkey, raw_rst),
+                )
+                released += 1
+    return released
 
 
 @contextmanager
@@ -1093,21 +1346,23 @@ def policy(db, name, *, enabled=None, wake=None, redeem=None, smart_redeem=None,
                            (Jsonb(modes) if modes is not None else None, name))
         snap_data = None
         if a.get("last_snapshot"):
-            snap_row = one(db, "SELECT data FROM snapshots WHERE id=%s", (a["last_snapshot"],))
+            snap_row = one(db, "SELECT at, data FROM snapshots WHERE id=%s", (a["last_snapshot"],))
             if snap_row and isinstance(snap_row.get("data"), dict):
                 snap_data = snap_row["data"]
-                plan_tag, prio, min_reset = snapshot_summary_fields(
-                    a["provider"], snap_data, now(), targets=a["targets"], wake=a["wake"], redeem=a["redeem"]
+                obs_at = snapshot_observed_at(snap_data, snap_row.get("at"))
+                plan_tag, prio, min_reset, probe_reset = snapshot_probe_summary(
+                    a["provider"], snap_data, now(),
+                    targets=a["targets"], wake=a["wake"], redeem=a["redeem"], observed_at=obs_at,
                 )
                 db.execute(
-                    "UPDATE accounts SET plan_tag=%s, probe_priority=%s, min_reset_at=%s WHERE name=%s",
-                    (plan_tag, prio, min_reset, name),
+                    "UPDATE accounts SET plan_tag=%s, probe_priority=%s, min_reset_at=%s, probe_reset_at=%s WHERE name=%s",
+                    (plan_tag, prio, min_reset, probe_reset, name),
                 )
         if modes_changed and snap_data is not None:
             from .bindings import wake_signals
             groups_map = snap_data.get("groups") or {}
             pending_wakes = db.execute(
-                "SELECT id, target, context FROM actions WHERE account=%s AND kind='wake' AND state='pending'",
+                "SELECT id, account, generation, target, attempts, context FROM actions WHERE account=%s AND kind='wake' AND state='pending'",
                 (name,),
             ).fetchall()
             for pw in pending_wakes or ():
@@ -1124,7 +1379,19 @@ def policy(db, name, *, enabled=None, wake=None, redeem=None, smart_redeem=None,
                 filtered = wake_signals(new_modes_val, pw["target"], wins, sigs, fallback_windows=fb_wins)
                 if not filtered:
                     db.execute("UPDATE actions SET state='closed', outcome='mode_filtered' WHERE id=%s", (pw["id"],))
+                    release_unattempted_window_resets(db, [pw])
                 elif filtered != sigs:
+                    dropped = set(sigs) - set(filtered)
+                    if (pw.get("attempts") or 0) == 0 and dropped and isinstance(ctx_w.get("claimed_resets"), dict):
+                        release_unattempted_window_resets(db, [pw], only_signals=dropped)
+                        rem_claimed = {
+                            k: v for k, v in normalize_claimed_resets(ctx_w.get("claimed_resets")).items()
+                            if k not in dropped
+                        }
+                        if rem_claimed:
+                            ctx_w["claimed_resets"] = rem_claimed
+                        else:
+                            ctx_w.pop("claimed_resets", None)
                     ctx_w["signals"] = filtered
                     db.execute("UPDATE actions SET context=%s WHERE id=%s", (Jsonb(ctx_w), pw["id"]))
         if old_lead != a["lead_seconds"] or (old_smart and not a.get("smart_redeem")):
@@ -1135,12 +1402,16 @@ def policy(db, name, *, enabled=None, wake=None, redeem=None, smart_redeem=None,
                        WHERE account=%s AND kind='redeem' AND state='pending' AND expires IS NOT NULL""",
                        (a["lead_seconds"], a["lead_seconds"], now(), name))
         if a["targets"] is not None:
-            db.execute("""UPDATE actions SET state='closed',outcome='target_removed' WHERE account=%s
-                       AND kind='wake' AND state='pending' AND NOT (target = ANY(%s::text[]))""",
-                       (name, list(a["targets"])))
+            closed_t = db.execute("""UPDATE actions SET state='closed',outcome='target_removed' WHERE account=%s
+                       AND kind='wake' AND state='pending' AND NOT (target = ANY(%s::text[]))
+                       RETURNING id, account, generation, kind, target, attempts, context""",
+                       (name, list(a["targets"]))).fetchall()
+            release_unattempted_window_resets(db, closed_t)
         if not a["enabled"] or not a["wake"]:
-            db.execute("""UPDATE actions SET state='closed',outcome='disabled' WHERE account=%s
-                       AND kind='wake' AND state='pending'""", (name,))
+            closed_d = db.execute("""UPDATE actions SET state='closed',outcome='disabled' WHERE account=%s
+                       AND kind='wake' AND state='pending'
+                       RETURNING id, account, generation, kind, target, attempts, context""", (name,)).fetchall()
+            release_unattempted_window_resets(db, closed_d)
         notify_wakeup(db)
 
 
@@ -1162,7 +1433,7 @@ def rebind_account(db, name):
                        wake_models='{}'::jsonb, probe_configs='{}'::jsonb, probe_state='{}'::jsonb,
                        check_only=FALSE,
                        generation=CASE WHEN status='identity_mismatch' THEN NULL ELSE generation END,last_snapshot=NULL,
-                       plan_tag='',probe_priority=NULL,min_reset_at=NULL,
+                       plan_tag='',probe_priority=NULL,min_reset_at=NULL,probe_reset_at=NULL,
                        status='awaiting_login',error=NULL,failures=0,due_at=0 WHERE name=%s""", (name,))
             strip_superseded_models(db, a["last_snapshot"])
             should_rename = (
@@ -1191,9 +1462,10 @@ def stop_account_tasks(db, name, *, pause=True, outcome="stopped_by_operator"):
         closed = db.execute(
             """UPDATE actions SET state='closed', outcome=COALESCE(outcome, %s)
                WHERE account=%s AND state IN ('pending','dispatching','observe','verify')
-               RETURNING id""",
+               RETURNING id, account, generation, kind, target, attempts, context""",
             (outcome, name),
         ).fetchall()
+        release_unattempted_window_resets(db, closed)
         if pause:
             db.execute(
                 "UPDATE accounts SET enabled=FALSE, probe_priority=NULL, check_only=FALSE, due_at=%s WHERE name=%s",
@@ -1221,9 +1493,10 @@ def trash_account(db, name, *, reason=""):
         closed = db.execute(
             """UPDATE actions SET state='closed', outcome=COALESCE(outcome, 'account_trashed')
                WHERE account=%s AND state IN ('pending','dispatching','observe','verify')
-               RETURNING id""",
+               RETURNING id, account, generation, kind, target, attempts, context""",
             (name,),
         ).fetchall()
+        release_unattempted_window_resets(db, closed)
         ts = a.get("trashed_at") or now()
         db.execute(
             """UPDATE accounts SET enabled=FALSE, trashed_at=%s, trash_reason=%s,

@@ -1,4 +1,4 @@
-"""Regression tests covering all 23 scenarios from Astra's audit §15 plus conformance & hygiene checks.
+"""Regression tests covering end-to-end scheduling scenarios, conformance, and hygiene checks.
 
 Strictly offline: zero network traffic, zero real OAuth logins, zero real account quota spent.
 """
@@ -123,9 +123,15 @@ class AuditRegressionTests(unittest.TestCase):
                         self.account["check_only"] = False
                         return FakeCursor([])
                     if s.startswith("UPDATE accounts SET status=%s,generation=%s"):
-                        st, gen, ident, ptag, mres, sid, seen, _name = args
-                        self.account.update(status=st, generation=gen, identity=ident, plan_tag=ptag,
-                                            probe_priority=None, min_reset_at=mres, last_snapshot=sid, last_seen=seen)
+                        if len(args) == 9:
+                            st, gen, ident, ptag, mres, pres, sid, seen, _name = args
+                            self.account.update(status=st, generation=gen, identity=ident, plan_tag=ptag,
+                                                probe_priority=None, min_reset_at=mres, probe_reset_at=pres,
+                                                last_snapshot=sid, last_seen=seen)
+                        else:
+                            st, gen, ident, ptag, mres, sid, seen, _name = args
+                            self.account.update(status=st, generation=gen, identity=ident, plan_tag=ptag,
+                                                probe_priority=None, min_reset_at=mres, last_snapshot=sid, last_seen=seen)
                         return FakeCursor([])
                     if s.startswith("SELECT MIN(due_at) AS due FROM actions WHERE account=%s AND generation=%s AND state IN ('dispatching','observe','verify')"):
                         return FakeCursor([{"due": None}])
@@ -944,9 +950,9 @@ class AuditRegressionTests(unittest.TestCase):
                     crlf.append(str(p.relative_to(ROOT)))
         self.assertEqual(crlf, [], msg=f"Files contain CRLF line endings: {crlf}")
 
-    # Extra: Round-2 independent audit P2/P3 invariants.
+    # Extra: provider, console, and probe invariants.
     def test_extra_round2_audit_invariants(self):
-        # P2-1: Antigravity read_usage(verify_identity=True) ignores non-live fallback email; strict_identity rejects empty.
+        # Antigravity read_usage(verify_identity=True) ignores non-live fallback email; strict_identity rejects empty.
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(profiles, "STATE", Path(tmp)):
             ag = providers.Antigravity(profiles.Profile("agy_test"))
             with mock.patch.object(ag, "_ensure_version"), \
@@ -959,7 +965,7 @@ class AuditRegressionTests(unittest.TestCase):
                 quota.verified_identity("antigravity", snap_ag, {}, strict_identity=True)
             self.assertEqual(quota.verified_identity("antigravity", snap_ag, {}), {})
 
-        # P2-2: _quick(op="model") on a closed pool raises and never reopens the pool (neither with slug nor empty string).
+        # _quick(op="model") on a closed pool raises and never reopens the pool (neither with slug nor empty string).
         acct = {"name": "c_q", "provider": "codex", "trashed_at": None, "targets": {"codex": ""}, "window_modes": None, "last_snapshot": 1, "wake": True}
         snap_q = {"groups": {"codex": {"windows": {}}, "other": {"windows": {}}}, "models": [{"id": "gpt-6-luna", "efforts": ["low"]}]}
         with mock.patch.object(console, "one", return_value=acct), \
@@ -970,7 +976,7 @@ class AuditRegressionTests(unittest.TestCase):
                     console._quick(mock.Mock(), "c_q", {"op": "model", "key": "other", "value": val})
             qpc.assert_not_called()
 
-        # P2-6: effective_targets forwards now_ts/catalog_hash/plan_tag so expired rejections recover.
+        # effective_targets forwards now_ts/catalog_hash/plan_tag so expired rejections recover.
         models = [
             {"id": "cheap", "flags": [], "tiers": ["default"], "efforts": ["low"], "prices": {"standard": {"input": "0.1", "output": "0.1"}}},
             {"id": "mid", "flags": [], "tiers": ["default"], "efforts": ["low"], "prices": {"standard": {"input": "1.0", "output": "1.0"}}},
@@ -981,7 +987,7 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertEqual(bindings.effective_targets("codex", None, snap_m, wake_models=wm, now_ts=AT + 90000, catalog_hash="h1", plan_tag="PLUS")["codex"]["model"], "cheap")
         self.assertEqual(bindings.effective_targets("codex", None, snap_m, wake_models=wm, now_ts=AT, catalog_hash="h2", plan_tag="PLUS")["codex"]["model"], "cheap")
 
-        # P2-10: dubias3 partial (2/3 rounds) is NOT saved as comparable fingerprint; effort="" is filtered (not skipped).
+        # dubias3 partial (2/3 rounds) is NOT saved as comparable fingerprint; effort="" is filtered (not skipped).
         seq = " ".join(str((i * 17 + 7) % 355 + 1) for i in range(300))
         with mock.patch.object(dubias, "analyze_dubias_outputs", return_value=(
             {"decision": "partial", "prediction": "m1"},
@@ -1007,7 +1013,7 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertIn("pool=%s", sqls[0][0])
         self.assertIn("p.effort=%s", sqls[1][0])
 
-        # P2-11: Multi-pool Codex: codex 5h 0->1 with allowed False->True must NOT leak permission to untouched sibling pool.
+        # Multi-pool Codex: codex 5h 0->1 with allowed False->True must NOT leak permission to untouched sibling pool.
         prev_mp = {
             "allowed": False,
             "groups": {
@@ -1023,12 +1029,12 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertNotIn("permission", recs_mp.get("codex", []))
         self.assertNotIn("codex_spark", recs_mp)
 
-        # P2-12: _providers_for_sources scopes google-only changes to antigravity only.
+        # _providers_for_sources scopes google-only changes to antigravity only.
         self.assertEqual(catalog._providers_for_sources({"openrouter:google"}), {"antigravity"})
         self.assertEqual(catalog._providers_for_sources({"openai"}), {"codex", "antigravity"})
         self.assertEqual(catalog._providers_for_sources({"anthropic"}), {"claude", "antigravity"})
 
-        # P2-13: _global_quick_bar excludes enabled=False accounts.
+        # _global_quick_bar excludes enabled=False accounts.
         rows_bar = [
             {"provider": "codex", "status": "ready", "enabled": True, "wake": True, "trashed_at": None, "targets": None, "window_modes": None,
              "snap": {"groups": {"codex": {"windows": {"primary": {"label": "5h", "minutes": 300, "remaining": 0.5, "disabled": False}}}}}},
@@ -1042,12 +1048,12 @@ class AuditRegressionTests(unittest.TestCase):
             console_ui.reset_context(tok_ctx)
         self.assertIn("（1/1）", bar_html)
 
-        # P3-2: ProbeRunner.shutdown releases executor cleanly.
+        # ProbeRunner.shutdown releases executor cleanly.
         pr = console_probes.ProbeRunner(max_workers=1)
         pr.shutdown(wait=True)
         self.assertTrue(pr._executor._shutdown)
 
-        # P3-4: Claude or_fresh_cl rejects stale day.
+        # Claude or_fresh_cl rejects stale day.
         cl_snap = {"groups": {"Claude": {"windows": {}}}, "models": [{"id": "claude-sonnet-5", "name": "Sonnet"}]}
         cl_book = {
             "release": catalog.app_release(), "wanted": "w1", "day": datetime.date(2026, 12, 16), "errors": {},
@@ -1061,13 +1067,13 @@ class AuditRegressionTests(unittest.TestCase):
             catalog.attach_prices("claude", cl_snap, cl_book)
         self.assertEqual(cl_snap["models"][0]["prices"]["standard"], {"input": "3.0", "output": "15.0"})
 
-        # P3-5: dubias _supports rejects bool response_count.
+        # dubias _supports rejects bool response_count.
         self.assertFalse(dubias._supports(
             {"built_at": "b1", "models": [{"id": "m1", "response_count": True}]},
             {"schema": "shared-detector-v2", "bank_built_at": "b1", "model_ids": ["m1"], "response_counts": [1]},
         ))
 
-        # P2-3: auth.set_admin_status / delete_admin_user lock active admins BEFORE target username.
+        # auth.set_admin_status / delete_admin_user lock active admins BEFORE target username.
         for fn in (lambda d: auth.set_admin_status(d, "a1", disabled=True), lambda d: auth.delete_admin_user(d, "a1")):
             seq_sql = []
             class AdmDB:
@@ -1085,7 +1091,7 @@ class AuditRegressionTests(unittest.TestCase):
             self.assertIn("ORDER BY id FOR UPDATE", seq_sql[0])
             self.assertIn("WHERE username=%s FOR UPDATE", seq_sql[1])
 
-        # P2-7: probe.on_snapshot_recorded skips failing _request_verifier candidate before writing state.
+        # probe.on_snapshot_recorded skips failing _request_verifier candidate before writing state.
         class ProbeDB:
             def __init__(self):
                 self.updates = []
@@ -1115,7 +1121,7 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertEqual(pdb.updates[-1]["verifier"], "v2")
         self.assertIn("v1", pdb.updates[-1]["excluded"])
 
-        # P2-8, P1-1 (/check failure -> check_failed), P2-5 (/run-schedule rejects enabled=False) via HTTP console.
+        # Check failure (/check -> check_failed) and disabled schedule guard (/run-schedule rejects enabled=False) via HTTP console.
         from http.client import HTTPConnection
         from urllib.parse import urlencode
         backend = auth.FullAuthBackend(0)
@@ -1172,7 +1178,7 @@ class AuditRegressionTests(unittest.TestCase):
                 th.join(timeout=2)
             self.assertTrue(srv._probe_runner._executor._shutdown)
 
-        # R2-P2-1/2: worker.tick releases claim_account lock before reconcile; reconcile ignores missing/awaiting_login targets.
+        # worker.tick releases claim_account lock before reconcile; reconcile ignores missing/awaiting_login targets.
         events = []
         @contextmanager
         def fake_claim(_db, _runner, _at):
@@ -1188,7 +1194,7 @@ class AuditRegressionTests(unittest.TestCase):
             self.assertTrue(worker_mod.tick(mock.Mock(), "r1"))
         self.assertEqual(events, ["lock_enter", "run:False", "lock_exit", "reconcile:codex_pending_deadbeef"])
 
-        # R2-P2-2: Stale source row removed before dual lock is acquired must NOT update target.
+        # Stale source row removed before dual lock is acquired must NOT update target.
         ident = {"user": "u-stale", "workspace": "ws-stale"}
         tgt = profiles.canonical_account_id("codex", ident, "s@example.com")
         src = "codex_pending_abcdef01"
@@ -1212,7 +1218,7 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertEqual(db_mod.reconcile_account_identity_key(StaleRowDB(), src), tgt)
         self.assertEqual(target_writes, [])
 
-        # R2-P2-14 / awaiting_login guard: unbound awaiting_login target is never silently merged into.
+        # awaiting_login guard: unbound awaiting_login target is never silently merged into.
         class UnboundTargetDB:
             def execute(self, sql, args=()):
                 s = " ".join(sql.split())
@@ -1227,7 +1233,7 @@ class AuditRegressionTests(unittest.TestCase):
                 return FakeCursor([])
         self.assertEqual(db_mod.reconcile_account_identity_key(UnboundTargetDB(), src), src)
 
-        # R2-P2-3: check_only preserves expiring pending redeem and concurrent due_at=0 tightening when claim_due is set.
+        # check_only preserves expiring pending redeem and concurrent due_at=0 tightening when claim_due is set.
         class SchedDB:
             def __init__(self, pending_due, urgent_due=None, urgent_exp=None, cur_due=AT + 30):
                 self.pending_due = pending_due
@@ -1271,7 +1277,7 @@ class AuditRegressionTests(unittest.TestCase):
         # Concurrent /run-schedule setting due_at=0 during claimed check_only writes AT+1 instead of AT+600.
         self.assertEqual(_run_sched(SchedDB(None, cur_due=0)), AT + 1)
 
-        # R2-P2-4 / R3-P1-1: manual_check followed by poll compares against prior non-manual_check snapshot (id < sid),
+        # manual_check followed by poll compares against prior non-manual_check snapshot (id < sid),
         # never against the newly inserted poll snapshot itself.
         s_old = {"id": 1, "account": "c_mc", "generation": "g1", "reason": "poll", "at": AT - 600, "data": _snap(0.0, AT - 10, 0.5, AT + 86400)}
         s_chk = {"id": 2, "account": "c_mc", "generation": "g1", "reason": "manual_check", "at": AT - 60, "data": _snap(1.0, AT + 18000, 0.5, AT + 86400)}
@@ -1299,7 +1305,7 @@ class AuditRegressionTests(unittest.TestCase):
             self.assertIn("primary", qw.call_args.args[1])
         self.assertEqual(mcdb._seq, 3)
 
-        # R3-P1-1: when only a manual_check snapshot exists before poll, baseline must be None (is_initial=True).
+        # when only a manual_check snapshot exists before poll, baseline must be None (is_initial=True).
         mcdb2 = McDB(dict(acct_mc, last_snapshot=2))
         mcdb2.snapshots = {2: copy.deepcopy(s_chk)}
         mcdb2._seq = 2
@@ -1309,7 +1315,7 @@ class AuditRegressionTests(unittest.TestCase):
             quw.assert_called_once()
             self.assertTrue(quw.call_args.kwargs["is_initial"])
 
-        # R3-P3-2: reconcile returns `name` (not `target`) if source row vanished with no redirect.
+        # reconcile returns `name` (not `target`) if source row vanished with no redirect.
         src2_reads = [0]
         class DeletedNoRedirDB:
             def execute(self, sql, args=()):
@@ -1325,7 +1331,7 @@ class AuditRegressionTests(unittest.TestCase):
                 return FakeCursor([])
         self.assertEqual(db_mod.reconcile_account_identity_key(DeletedNoRedirDB(), src), src)
 
-        # R2-P3-1: worker.serve() reaps stale probe_jobs on startup and shuts down shared _probe_runner in finally.
+        # worker.serve() reaps stale probe_jobs on startup and shuts down shared _probe_runner in finally.
         fake_runner = mock.Mock()
         fake_srv = mock.Mock(_probe_runner=fake_runner)
         fake_srv.serve_forever = lambda **_kw: None
@@ -1347,7 +1353,7 @@ class AuditRegressionTests(unittest.TestCase):
         reap_fn.assert_called_once()
         fake_runner.shutdown.assert_called_once_with(wait=False)
 
-        # R2-P3-3: quota.verified_identity strips whitespace-only Antigravity email.
+        # quota.verified_identity strips whitespace-only Antigravity email.
         with self.assertRaises(quota.IdentityChanged):
             quota.verified_identity("antigravity", {"email": "   \t "}, {}, strict_identity=True)
 
@@ -1417,7 +1423,7 @@ class AuditRegressionTests(unittest.TestCase):
         import re as _re
         from quota_refresh import auth as auth_mod, catalog as cat_mod, device as dev_mod, imports as imp_mod, probe as probe_mod, providers as prov_mod
 
-        # P1-01: staggered masking T0->T1->T2->T3 repeated 3x produces 0 recoveries across window_obs.
+        # staggered masking T0->T1->T2->T3 repeated 3x produces 0 recoveries across window_obs.
         R, W = AT + 18000, AT + 400000
         def _ag_snap(r5, d5, rst5, rw, obs=None):
             s = {"allowed": True, "groups": {"Gemini Models": {"blocked": False, "windows": {
@@ -1446,7 +1452,7 @@ class AuditRegressionTests(unittest.TestCase):
         c_none = _ag_snap(0.98, False, R + 277, 0.01)
         self.assertEqual(quota.recoveries(p_none, c_none, AT, AT + 60, provider="antigravity"), {})
 
-        # P1-02: short mode preserves structural pool kind when 5h is temporarily disabled or absent.
+        # short mode preserves structural pool kind when 5h is temporarily disabled or absent.
         w_masked = {"5h/5h": {"label": "5h", "disabled": True}, "w/weekly": {"label": "weekly", "disabled": False}}
         self.assertEqual(bindings.wake_signals({"*": "short"}, "Gemini Models", w_masked, ["w/weekly"]), [])
         self.assertEqual(
@@ -1457,7 +1463,7 @@ class AuditRegressionTests(unittest.TestCase):
             [],
         )
 
-        # P1-03: Antigravity unmasked full+None suppressed during sibling jitter; Codex null-reset pins episode start.
+        # Antigravity unmasked full+None suppressed during sibling jitter; Codex null-reset pins episode start.
         s1 = _ag_snap(1.0, True, None, 0.0)
         s2 = _ag_snap(1.0, False, None, 0.028)
         _, obs2, meta2 = quota.analyze_snapshot_transition(s1, s2, AT, AT + 60, provider="antigravity")
@@ -1479,7 +1485,7 @@ class AuditRegressionTests(unittest.TestCase):
         _, cx_obs2, _ = quota.analyze_snapshot_transition(cx1, cx0, AT, AT + 5000, provider="codex")
         self.assertEqual(cx_obs2["codex"]["unstarted_null"]["primary"]["start"], AT)
 
-        # P1-05: flat Codex credential rejected for Antigravity and Claude; conflicting object rejected; opaque allowed.
+        # flat Codex credential rejected for Antigravity and Claude; conflicting object rejected; opaque allowed.
         flat_codex = {
             "auth_mode": "chatgpt", "account_id": "acc-1", "id_token": "hdr.pay.sig",
             "oauth_provenance": {"issuer": "https://auth.openai.com", "client_id": "app_123"},
@@ -1493,7 +1499,7 @@ class AuditRegressionTests(unittest.TestCase):
             login.validate_provider_credential_shape("claude", obj={"claudeAiOauth": {}, "auth_mode": "chatgpt"}, refresh="sk-ant-ort1")
         login.validate_provider_credential_shape("antigravity", obj={"refresh_token": "opaque_rt_value"}, refresh="opaque_rt_value")
 
-        # P1-06: copytree failure cleans staging & never activates partial or missing source session.
+        # copytree failure cleans staging & never activates partial or missing source session.
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.object(profiles, "STATE", Path(tmp)), \
                 mock.patch.object(db_mod, "STATE", Path(tmp)), \
@@ -1543,7 +1549,7 @@ class AuditRegressionTests(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 db_mod.reconcile_account_identity_key(_MissDB(), src_miss)
 
-        # P1-07: untrusted proxy peer rejected even with X-Forwarded-Proto: https.
+        # untrusted proxy peer rejected even with X-Forwarded-Proto: https.
         pub = auth_mod.FullAuthBackend(9443, public=True, trust_proxy=True, allow_bare_ip=True, allow_http=False)
         hdr_https = {"Host": "203.0.113.10:9443", "X-Forwarded-Proto": "https"}
         self.assertFalse(pub.allowed_transport(hdr_https, is_tls=False, peer="203.0.113.99"))
@@ -1552,7 +1558,7 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertTrue(pub.allowed_transport(hdr_https, is_tls=False, peer="127.0.0.1"))
         self.assertTrue(pub.allowed_transport({"Host": "203.0.113.10:9443"}, is_tls=True, peer="203.0.113.99"))
 
-        # P2-01: delayed blocked/allowed flip + unscoped pool A suppression.
+        # delayed blocked/allowed flip + unscoped pool A suppression.
         def _cx(rem, blk, allowed, obs=None):
             s = {"allowed": allowed, "groups": {"codex": {"blocked": blk, "spend_blocked": False, "windows": {
                 "primary": {"remaining": rem, "unit": "fraction", "reset": R, "disabled": False, "minutes": 300},
@@ -1578,7 +1584,7 @@ class AuditRegressionTests(unittest.TestCase):
             permission_groups=full_prev, permission_cur_groups=full_cur,
         ))
 
-        # P2-02: (A) near-expiry full-window advance confirmed on next stable read; (B) 0 -> 0.028 -> 0.65.
+        # (A) near-expiry full-window advance confirmed on next stable read; (B) 0 -> 0.028 -> 0.65.
         na0 = _cx(0.98, False, True); na0["groups"]["codex"]["windows"]["primary"]["reset"] = AT + 5
         na1 = _cx(1.0, False, True); na1["groups"]["codex"]["windows"]["primary"]["reset"] = AT + 18005
         ra1, oa1, _ = quota.analyze_snapshot_transition(na0, na1, AT - 60, AT, provider="codex")
@@ -1591,7 +1597,7 @@ class AuditRegressionTests(unittest.TestCase):
         rp, _, _ = quota.analyze_snapshot_transition(p1, p_prog, AT + 60, AT + 120, provider="codex")
         self.assertEqual(rp, {"codex": ["primary"]})
 
-        # P2-03: strict _is_unsupported_agy_agent checks.
+        # strict _is_unsupported_agy_agent checks.
         for case in (
             (1, {"num_turns": 0, "usage": {"input_tokens": 5}, "error": 'unknown agent "qr-minimal"'}, "", ""),
             (1, {"num_turns": 0, "response": "OK", "error": 'unknown agent "qr-minimal"'}, "", ""),
@@ -1607,18 +1613,18 @@ class AuditRegressionTests(unittest.TestCase):
         ))
         self.assertTrue(prov_mod._is_unsupported_agy_agent(2, None, "", "Error: unknown flag: --agent", agent_name="qr-minimal"))
 
-        # P2-04: pool model eligibility.
+        # pool model eligibility.
         with self.assertRaises(ValueError):
             bindings.validate_pool_model("claude", "haiku", [], "Opus", {"scope_key": "seven_day_opus"})
         bindings.validate_pool_model("claude", "opus", [], "Opus", {"scope_key": "seven_day_opus"})
         with self.assertRaises(ValueError):
             bindings.validate_pool_model("antigravity", "claude-opus-4-6", [], "Gemini Models", {"members": []})
 
-        # P2-05: Claude grant requires explicit next_grant_id.
+        # Claude grant requires explicit next_grant_id.
         self.assertFalse(claude.claude_grant_usable_now({"id": "g1", "status": "available", "usable_now": True}, None))
         self.assertTrue(claude.claude_grant_usable_now({"id": "g1", "status": "available", "usable_now": True}, "g1"))
 
-        # P2-06 + P3-C: stale_cache blocks auto_cheaper; Claude per-model official fallback.
+        # stale_cache blocks auto_cheaper; Claude per-model official fallback.
         models_mix = [
             {"id": "m-old", "efforts": ["low"], "prices": {"standard": {"input": "5", "output": "15"}}, "price_origin": "stale_cache"},
             {"id": "m-new", "efforts": ["low"], "prices": {"standard": {"input": "1", "output": "3"}}, "price_origin": "openrouter_api"},
@@ -1643,7 +1649,7 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertEqual(by_id["claude-haiku-4-5"]["price_origin"], "openrouter_api")
         self.assertEqual(by_id["claude-opus-4-6"]["price_origin"], "official")
 
-        # P2-08: app_release matches independent CRLF->LF SHA-256 (even with literal \r\n in source).
+        # app_release matches independent CRLF->LF SHA-256 (even with literal \r\n in source).
         root_dir = Path(cat_mod.__file__).resolve().parent
         rel_lines = "".join(
             f"{hashlib.sha256(p.read_bytes().replace(bytes([13, 10]), bytes([10]))).hexdigest()}  quota_refresh/{p.name}\n"
@@ -1652,7 +1658,7 @@ class AuditRegressionTests(unittest.TestCase):
         cat_mod.app_release.cache_clear()
         self.assertEqual(cat_mod.app_release(), hashlib.sha256(rel_lines.encode()).hexdigest()[:16])
 
-        # P2-09: shared slot lock + callable extra_busy evaluated inside critical section.
+        # shared slot lock + callable extra_busy evaluated inside critical section.
         sl = threading.RLock()
         d_log = dev_mod.DeviceLogins(slot_lock=sl)
         i_job = imp_mod.ImportJobs(slot_lock=sl)
@@ -1669,7 +1675,7 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertEqual(seen_busy, [True])
         self.assertEqual([p["slot"] for p in picked], ["codex_pending_22222222"])
 
-        # P2-10: POSIX quota-refresh.sh credential trimmer whitelist & camelCase support.
+        # POSIX quota-refresh.sh credential trimmer whitelist & camelCase support.
         sh_txt = (ROOT / "deploy" / "quota-refresh.sh").read_text(encoding="utf-8")
         m_py = _re.search(r'"\$payload_tmp" <<\'PY\'\n(.*?)\nPY\n', sh_txt, _re.S)
         self.assertIsNotNone(m_py)
@@ -1688,13 +1694,13 @@ class AuditRegressionTests(unittest.TestCase):
             self.assertEqual(t_cl, {"claudeAiOauth": {"refreshToken": "rt", "subscriptionType": "max"}})
             t_ag = _run_trim({"token": {"refresh_token": "1//x", "expiry_timestamp": 9999999999, "id_token": "id1", "junk": 1}}, "antigravity")
             self.assertEqual(t_ag["token"], {"refresh_token": "1//x", "expiry_timestamp": 9999999999, "id_token": "id1"})
-            # R6-P3-4: non-dict array element rejected cleanly; cross-vendor envelope preserved for server validation.
+            # non-dict array element rejected cleanly; cross-vendor envelope preserved for server validation.
             fp_bad = Path(tmp) / "bad.json"
             fp_bad.write_text("[123]", encoding="utf-8")
             bad_res = subprocess.run([sys.executable, "-B", "-c", m_py.group(1), "import", "codex", "", str(fp_bad)], capture_output=True, text=True)
             self.assertNotEqual(bad_res.returncode, 0)
             self.assertIn("JSON object", bad_res.stderr)
-            # P1-02: explicit target mismatch is rejected client-side; unknown target preserves envelope for server validation.
+            # explicit target mismatch is rejected client-side; unknown target preserves envelope for server validation.
             fp_cross = Path(tmp) / "cross.json"
             fp_cross.write_text(json.dumps({"tokens": {"refresh_token": "rt1"}}), encoding="utf-8")
             cross_res = subprocess.run([sys.executable, "-B", "-c", m_py.group(1), "import", "claude", "", str(fp_cross)], capture_output=True, text=True)
@@ -1703,7 +1709,7 @@ class AuditRegressionTests(unittest.TestCase):
             t_cross_unk = _run_trim({"tokens": {"refresh_token": "rt1"}}, "")
             self.assertIn("tokens", t_cross_unk)
 
-        # P2-11 & P2-12: SQL checks for reopenable non-consuming redeem outcomes and peer provider/pool predicates.
+        # SQL checks for reopenable non-consuming redeem outcomes and peer provider/pool predicates.
         eng_src = (root_dir / "engine.py").read_text(encoding="utf-8")
         self.assertIn("actions.state='closed' AND actions.outcome='nothingToReset' AND EXCLUDED.expires IS NOT NULL", eng_src)
         self.assertIn("actions.state='closed' AND actions.outcome IN ('not_limited','cooldown')", eng_src)
@@ -1716,7 +1722,7 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertIn("a.provider=%s", peer_sqls[-1][0])
         self.assertIn("p.pool=%s", peer_sqls[-1][0])
 
-        # R6-P2-2: set_window_class & class_state preserve dual pool kind while 5h is temporarily disabled.
+        # set_window_class & class_state preserve dual pool kind while 5h is temporarily disabled.
         detail_masked = {"Gemini Models": {"windows": {
             "5h/5h": {"minutes": 300, "disabled": True, "remaining": 0.98, "unit": "fraction"},
             "w/weekly": {"minutes": 10080, "disabled": False, "remaining": 0.5, "unit": "fraction"},
@@ -1736,7 +1742,7 @@ class AuditRegressionTests(unittest.TestCase):
         self.assertEqual(bindings.class_state("antigravity", {"Gemini Models": ""}, {"Gemini Models": "all"}, detail_masked, "short"), "on")
         self.assertEqual(bindings.class_state("antigravity", {"Gemini Models": ""}, {"Gemini Models": "weekly"}, detail_masked, "short"), "off")
 
-        # R6-P3-1: Google JWT + account_id accepted for Antigravity; claudeAiOauth=null & auth_method="oauth" non-fatal; outer wrapper checked.
+        # Google JWT + account_id accepted for Antigravity; claudeAiOauth=null & auth_method="oauth" non-fatal; outer wrapper checked.
         import base64
         g_pay = base64.urlsafe_b64encode(b'{"iss":"https://accounts.google.com"}').decode().rstrip("=")
         login.validate_provider_credential_shape(
@@ -1748,7 +1754,7 @@ class AuditRegressionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             login._validate_outer_wrapper("antigravity", json.dumps({"claudeAiOauth": {"refreshToken": "sk-ant-ort1"}, "accounts": []}))
 
-        # R6-P3-2: same-Unix-second poll preserves pending_advance instead of dropping it.
+        # same-Unix-second poll preserves pending_advance instead of dropping it.
         _, oa_same, _ = quota.analyze_snapshot_transition(na1, na2, AT, AT, provider="codex")
         self.assertIn("primary", (oa_same.get("codex") or {}).get("pending_advance") or {})
         na_same = copy.deepcopy(na2); na_same["window_obs"] = oa_same
@@ -1757,7 +1763,7 @@ class AuditRegressionTests(unittest.TestCase):
 
 
 class _R3CycleMixin:
-    """Shared cycle/snapshot helpers for Round-3 and Round-4 regression suites."""
+    """Shared cycle/snapshot helpers for end-to-end regression suites."""
 
     def _make_codex_acct(self, name="cx_r3", *, targets=None, redeem=False, poll=600, lead=300):
         return {
@@ -1831,7 +1837,7 @@ class _R3CycleMixin:
 
 
 class AstraRound3EndToEndTests(_R3CycleMixin, unittest.TestCase):
-    """Standalone end-to-end call-count and contract regressions for Astra Round-3 (P1-N1..P2-R5)."""
+    """Standalone end-to-end call-count and contract regression suite."""
 
     def test_p1_n1_pending_advance_dual_window_single_send(self):
         # Dual-window pool with 5s old-reset offset sends exactly 1 wake for 0s, 1s, 6s, and 30s latency.
@@ -1876,6 +1882,14 @@ class AstraRound3EndToEndTests(_R3CycleMixin, unittest.TestCase):
                 cyc.read("poll")
                 cyc.wake_one()
                 cyc.schedule()
+                if latency < 16:
+                    # Within the 15s Codex floating-lock confirmation window, observe() schedules a +15s check.
+                    self.assertEqual(db.account["due_at"], now_box[0] + 15)
+                    now_box[0] = max(now_box[0] + 20, 1326)
+                    cyc.a["due_at"] = db.account["due_at"]
+                    cyc.read("poll")
+                    cyc.wake_one()
+                    cyc.schedule()
                 self.assertEqual(len(wake_calls), 1)
                 self.assertEqual(db.account["due_at"], now_box[0] + 600)
 
@@ -2271,7 +2285,7 @@ class AstraRound3EndToEndTests(_R3CycleMixin, unittest.TestCase):
 
 
 class Round4ReviewRegressionTests(_R3CycleMixin, unittest.TestCase):
-    """End-to-end regressions for Round-4 independent review findings (P1-1..P2-4, P3-2/3/5/7)."""
+    """End-to-end regressions for scheduling, catalog, and quota-window invariants."""
 
     def test_p1_1_covered_pending_crash_manual_check_uncertain_and_same_second(self):
         # 1c: after_wake crashes (sent) -> manual_check -> poll (lat=0, 2, 6, 30) => strictly 1 send.
@@ -2617,7 +2631,7 @@ class Round4ReviewRegressionTests(_R3CycleMixin, unittest.TestCase):
         all_hidden = [{"id": "m-hid", "hidden": True, "flags": [], "efforts": ["low"]}]
         with self.assertRaises(ValueError):
             bindings.validate_pool_model("codex", "m-hid", all_hidden, "codex", {"windows": {}}, configured="m-hid")
-        # R6-P3-2: unlisted model with configured="" is also rejected when all catalog models are hidden.
+        # unlisted model with configured="" is also rejected when all catalog models are hidden.
         with self.assertRaises(ValueError):
             bindings.validate_pool_model("codex", "m-custom", all_hidden, "codex", {"windows": {}}, configured="")
         bindings.validate_pool_model("codex", "m-custom", all_hidden, "codex", {"windows": {}}, configured="m-custom")
@@ -2628,7 +2642,7 @@ class Round4ReviewRegressionTests(_R3CycleMixin, unittest.TestCase):
 
     def test_r6_and_r4_p3_polish_contracts(self):
         from quota_refresh import probe as probe_mod
-        # R6-P3-1: _load_covered_pending includes state='closed' with outcome in ('sent','uncertain').
+        # _load_covered_pending includes state='closed' with outcome in ('sent','uncertain').
         acct = self._make_codex_acct()
         db = self._make_cycle_db(acct)
         db.actions[9] = {
@@ -2637,7 +2651,7 @@ class Round4ReviewRegressionTests(_R3CycleMixin, unittest.TestCase):
         }
         cyc = engine.Cycle(db, acct, "codex:g1", mock.Mock(), clock=lambda: 1320)
         self.assertEqual(cyc._load_covered_pending([{"codex": {"pending_advance": {"primary": {"new_reset": 19305, "since": 1300}}}}]), {"codex": {"primary": [19305]}})
-        # R6-P3-3: newer expired reset in T2 manual_check (> base + jitter) overrides stale claimed T1 reset.
+        # newer expired reset in T2 manual_check (> base + jitter) overrides stale claimed T1 reset.
         now_box = [1000]
         acct3 = self._make_codex_acct(name="cx_r63")
         acct3["due_at"] = 1000
@@ -2660,12 +2674,12 @@ class Round4ReviewRegressionTests(_R3CycleMixin, unittest.TestCase):
             if rsn != "manual_check":
                 cyc3.wake_one()
         self.assertEqual(calls3, [1105, 19150])
-        # R6-P3-4: expiry_timestamp strictly checks positive finite int/float or digit string.
+        # expiry_timestamp strictly checks positive finite int/float or digit string.
         for bad in (None, False, True, 0, 0.0, -5, "", "   ", "0", "00", [0], [1], {"a": 1}):
             self.assertFalse(login._is_positive_expiry_ts(bad), bad)
         for good in (1, 1.5, 4070908800, "4070908800"):
             self.assertTrue(login._is_positive_expiry_ts(good), good)
-        # R4 P3-4: probe respects its 0.50 sibling recovery bar when weekly bounces 0 -> 0.15 without 5h reset jump.
+        # probe respects its 0.50 sibling recovery bar when weekly bounces 0 -> 0.15 without 5h reset jump.
         R = AT + 18000
         pm = {"allowed": True, "groups": {"Gemini Models": {"blocked": False, "windows": {
             "5h/5h": {"remaining": 0.0, "unit": "fraction", "reset": R, "disabled": True, "label": "5h"},
@@ -2676,7 +2690,7 @@ class Round4ReviewRegressionTests(_R3CycleMixin, unittest.TestCase):
             "w/weekly": {"remaining": 0.15, "unit": "fraction", "reset": R + 100000, "disabled": False, "label": "weekly"},
         }}}}
         self.assertIsNone(probe_mod.detect_unexpected_reset("antigravity", pm, cm, AT, AT + 60))
-        # R4 P3-6: stray secondary google credential file in dst causes _session_creds_match to return False.
+        # stray secondary google credential file in dst causes _session_creds_match to return False.
         with tempfile.TemporaryDirectory() as tmp:
             sp, dp = Path(tmp) / "src", Path(tmp) / "dst"
             (sp / ".gemini" / "antigravity-cli").mkdir(parents=True)
@@ -2690,7 +2704,7 @@ class Round4ReviewRegressionTests(_R3CycleMixin, unittest.TestCase):
 
 
 class AstraRound4RegressionTests(_R3CycleMixin, unittest.TestCase):
-    """End-to-end regressions for Astra Round-4 findings (P1-01, P1-02, P2-01, P2-02, P3-01)."""
+    """End-to-end regressions for closed-wake, credential trimming, and Claude grant handling."""
 
     def test_p1_01_unstarted_null_closed_after_send_or_dispatch_crash(self):
         snap = self._make_codex_snap(
@@ -3052,7 +3066,7 @@ class AstraRound4RegressionTests(_R3CycleMixin, unittest.TestCase):
                 self.assertEqual([fdb_t.accounts["cl_1"]["due_at"], fdb_t.accounts["cl_2"]["due_at"]], [AT + 600, AT + 600])
                 expected_ev = "card_reset_excluded" if redeem_outcome is not None else "unverified_reset_excluded"
                 self.assertTrue(any(expected_ev in ev for ev in fdb_t.reset_events), (expected_ev, fdb_t.reset_events))
-        # P3-N3 / P3-01: Claude reset section summary & detail KPI match unknown counts, malformed list, and missing reset_program.
+        # Claude reset section summary & detail KPI match unknown counts, malformed list, and missing reset_program.
         a_ui = {"name": "cl_1", "provider": "claude", "runner": "r1", "label": "", "enabled": True, "status": "ready",
                 "wake": True, "redeem": True, "smart_redeem": False, "lead_seconds": 300, "poll_seconds": 600,
                 "min_poll_seconds": 60, "accel_ratio": 0.25, "targets": None, "identity": {}, "last_snapshot": 1,

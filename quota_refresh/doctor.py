@@ -398,7 +398,7 @@ def inspect_installation(*, check_network=False):
                       WHERE j.entry='prune-history' AND j.runner=%s ORDER BY r.id DESC LIMIT 1""", (RUNNER,))
             report["maintenance"] = job
 
-            # Public listener + active admin without TOTP check (Wave 1 S-1 linkage)
+            # Public listener + active admin without TOTP check
             if pub_cfg_err:
                 _add_check(
                     checks, "public_totp_admins", "公网管理员 TOTP 绑定", "fail",

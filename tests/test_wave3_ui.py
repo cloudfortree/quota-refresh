@@ -1,4 +1,4 @@
-"""Wave 3 tests: UI polish, redeem confirmation modals, unified error pages, onboarding checklist & gzip transport."""
+"""UI polish, redeem confirmation modals, unified error pages, onboarding checklist, and gzip transport tests."""
 import copy
 import gzip
 import json

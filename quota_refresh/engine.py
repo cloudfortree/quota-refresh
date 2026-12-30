@@ -23,26 +23,42 @@ from .db import (
     claim_window_reset,
     get_pool_probe_state,
     lock,
+    merge_claimed_resets,
+    normalize_claimed_resets,
     notify_wakeup,
     now,
+    on_commit,
     one,
     recent_fingerprint_comparisons,
     reconcile_account_identity_key,
     record_probe_result,
+    release_unattempted_window_resets,
+    snapshot_probe_summary,
     snapshot_summary_fields,
     strip_superseded_models,
     transition_account_generation,
     update_pool_probe_state,
+    window_reset_claimed,
 )
 from .errors import DEFAULT_MAX_RETRY_FAILURES, STOPPED_DUE_AT, redact_obj, redact_secrets
 from .login import Busy, exclusive
-from .probe import detect_unexpected_reset, is_card_redemption_reset, on_snapshot_recorded
+from .probe import (
+    PENDING_PROBE_MAX_AGE_SECONDS,
+    annotate_pending_advance_origins,
+    defer_confirmed_alerts,
+    detect_unexpected_reset,
+    dispatch_confirmed_alerts,
+    is_card_redemption_reset,
+    on_snapshot_recorded,
+)
 from .profiles import RUNNER, Profile, format_account_display, is_pending_account_id
 from .providers import PROVIDERS, detect_binary_version
 from .quota import (
-    AccountUnavailable, AmbiguousSend, IdentityChanged, LoginRequired, ProviderError, RESET_JITTER_SECONDS,
-    analyze_snapshot_transition, codex_group_key as _codex_group_key, inferred_window_seconds,
-    is_floating_unstarted, number, recoveries, unstarted_deadlines, usable, verified_identity, window_evidence,
+    ANCHOR_JITTER_SECONDS, AccountUnavailable, AmbiguousSend, FULL_REMAINING_EPS, IdentityChanged, LoginRequired,
+    PENDING_ADVANCE_MIN_CONFIRM_SECONDS, ProviderError, RESET_JITTER_SECONDS, WINDOW_OBS_TTL_SECONDS,
+    analyze_snapshot_transition,
+    codex_group_key as _codex_group_key, inferred_window_seconds, is_floating_unstarted, number,
+    recoveries, snapshot_observed_at, unstarted_deadlines, usable, verified_identity, window_evidence,
 )
 from .settings import load_settings, load_wake_prompt
 
@@ -286,6 +302,24 @@ def _mark_action_observe(db, action_id, outcome, wake_result=None):
         db.execute("UPDATE actions SET state='observe',outcome=%s WHERE id=%s", (outcome, action_id))
 
 
+def _call_on_snapshot_recorded(db, account_row, prev_snap, cur_snap, prev_at, at, *, transition_result=None, covered_pending=None):
+    """Invoke on_snapshot_recorded passing transition_result/covered_pending when supported (keeps 6-arg test mocks compatible)."""
+    fn = on_snapshot_recorded
+    target = getattr(fn, "side_effect", None)
+    probe_fn = target if callable(target) else fn
+    try:
+        params = inspect.signature(probe_fn).parameters
+    except (TypeError, ValueError):
+        params = {}
+    has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    kwargs = {}
+    if has_varkw or "transition_result" in params:
+        kwargs["transition_result"] = transition_result
+    if has_varkw or "covered_pending" in params:
+        kwargs["covered_pending"] = covered_pending
+    return fn(db, account_row, prev_snap, cur_snap, prev_at, at, **kwargs)
+
+
 def _invoke_wake(client, selection, prompt, *, minimal=True):
     """Invoke provider wake with prompt/minimal while preserving compatibility with 3-arg test doubles."""
     fn = client.wake
@@ -305,6 +339,328 @@ def _invoke_wake(client, selection, prompt, *, minimal=True):
 
 
 REPLICA_SYNC_WINDOW_SECONDS = 900
+ROLLING_FLOATING_WAKE_WINDOW_SECONDS = 1800
+ROLLING_FLOATING_WAKE_LIMIT = 3
+SETTLED_THIRD_ATTEMPT_QUIET_SECONDS = 600
+SETTLED_THIRD_ATTEMPT_STABLE_FLOATING_SECONDS = 300
+FLOATING_LOCK_JITTER_SECONDS = 6
+
+
+def _window_action_outcome(row, wkey):
+    """Return normalized per-window settlement outcome for `wkey` on a wake action."""
+    if not isinstance(row, dict):
+        return ""
+    ctx = row.get("context") if isinstance(row.get("context"), dict) else {}
+    w_out = ctx.get("window_outcomes")
+    if isinstance(w_out, dict) and isinstance(w_out.get(wkey), str) and w_out[wkey]:
+        return w_out[wkey]
+    raw = row.get("outcome") or ""
+    if raw == "sent":
+        return "settled"
+    if raw == "unstarted_retry":
+        return "retry"
+    if raw == "unstarted_limit":
+        return "limit"
+    return raw
+
+
+def _tx(db):
+    """Return db.transaction() context manager when supported (defensive for minimal Mock doubles)."""
+    tx_fn = getattr(db, "transaction", None)
+    if callable(tx_fn):
+        ctx = tx_fn()
+        if hasattr(ctx, "__enter__") and hasattr(ctx, "__exit__"):
+            return ctx
+    return nullcontext()
+
+
+def _close_unattempted_wake(db, row, outcome, *, due_at=None):
+    """Atomically close an unattempted wake action and release its solely-owned window_resets claims."""
+    with _tx(db):
+        if due_at is not None:
+            db.execute(
+                "UPDATE actions SET state=%s,outcome=%s,due_at=%s WHERE id=%s",
+                ("closed", outcome, due_at, row["id"]),
+            )
+        else:
+            db.execute(
+                f"UPDATE actions SET state='closed',outcome='{outcome}' WHERE id=%s"
+                if outcome in ("target_removed", "mode_filtered")
+                else "UPDATE actions SET state='closed',outcome=%s WHERE id=%s",
+                (row["id"],) if outcome in ("target_removed", "mode_filtered") else (outcome, row["id"]),
+            )
+        release_unattempted_window_resets(db, [row])
+
+
+def _narrow_unattempted_wake(db, row, context, dropped, *, due_at=None):
+    """Atomically narrow a pending wake's signals and release dropped unattempted window_resets claims."""
+    with _tx(db):
+        if (row.get("attempts") or 0) == 0 and dropped and isinstance(context.get("claimed_resets"), dict):
+            release_unattempted_window_resets(db, [row], only_signals=dropped)
+            rem_claims = {
+                k: v for k, v in normalize_claimed_resets(context.get("claimed_resets")).items()
+                if k not in dropped
+            }
+            if rem_claims:
+                context["claimed_resets"] = rem_claims
+            else:
+                context.pop("claimed_resets", None)
+        if due_at is not None:
+            db.execute(
+                "UPDATE actions SET context=%s,due_at=%s WHERE id=%s",
+                (Jsonb(context), due_at, row["id"]),
+            )
+        else:
+            db.execute("UPDATE actions SET context=%s WHERE id=%s", (Jsonb(context), row["id"]))
+
+
+def _is_closed_attempted_wake(row):
+    """True when a closed wake action may already have sent/consumed a provider turn."""
+    if not isinstance(row, dict) or row.get("state") != "closed":
+        return False
+    outcome = row.get("outcome") or ""
+    if outcome in ("sent", "uncertain", "unstarted_limit"):
+        return True
+    return bool(
+        (row.get("attempts") or 0) > 0
+        and outcome not in (
+            "unstarted_retry", "failed", "invalid_model",
+            "retry_closed", "mode_filtered", "target_removed", "disabled",
+        )
+    )
+
+
+def _action_ambiguous_block(row, wkey=None):
+    """True when an in-flight, uncertain, or attempted-closed wake should block resending the same cycle."""
+    if not isinstance(row, dict):
+        return False
+    state = row.get("state")
+    w_out = _window_action_outcome(row, wkey) if wkey else (row.get("outcome") or "")
+    if state in ("dispatching", "observe"):
+        return w_out not in ("failed", "invalid_model")
+    if state == "done":
+        return w_out == "uncertain"
+    if state == "closed":
+        return _is_closed_attempted_wake(row)
+    return False
+
+
+def _window_floating_attempt(row, key):
+    """Return the per-window floating attempt number recorded on a wake action (1-based)."""
+    ctx = (row.get("context") if isinstance(row, dict) else None) or {}
+    fa = ctx.get("floating_attempts")
+    if isinstance(fa, dict):
+        val = fa.get(key)
+        if isinstance(val, int) and not isinstance(val, bool) and val > 0:
+            return val
+    raw = ctx.get("floating_attempt")
+    return raw if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0 else 1
+
+
+def _normalize_floating_group_episodes(raw_group_ep, window_keys=()):
+    """Read per-window floating episodes, transparently upgrading legacy group-level dicts."""
+    if not isinstance(raw_group_ep, dict) or not raw_group_ep:
+        return {}
+    if isinstance(raw_group_ep.get("start"), int) and not isinstance(raw_group_ep.get("start"), bool):
+        keys = [k for k in window_keys if isinstance(k, str) and k]
+        return {k: dict(raw_group_ep) for k in keys} if keys else {"_legacy": dict(raw_group_ep)}
+    out = {}
+    for k, val in raw_group_ep.items():
+        if isinstance(k, str) and isinstance(val, dict) and isinstance(val.get("start"), int) and not isinstance(val.get("start"), bool):
+            out[k] = dict(val)
+    return out
+
+
+def _pending_advance_old_resets(snap, group):
+    g_obs = ((snap or {}).get("window_obs") or {}).get(group)
+    pending = g_obs.get("pending_advance") if isinstance(g_obs, dict) and isinstance(g_obs.get("pending_advance"), dict) else {}
+    out = {}
+    for k, info in pending.items():
+        if isinstance(k, str) and isinstance(info, dict):
+            old_rst = info.get("old_reset")
+            if isinstance(old_rst, int) and not isinstance(old_rst, bool) and old_rst > 0:
+                out[k] = int(old_rst)
+    return out
+
+
+def _build_covered_windows(before, signals, floating, before_at, *, logical_resets=None):
+    """Record per-window coverage and pre-wake deadlines on dispatched wake actions."""
+    sigs = set(signals or ())
+    flt = set((floating or {}).keys())
+    lr_map = logical_resets if isinstance(logical_resets, dict) else {}
+    broad = bool(sigs & {"manual", "redeemed", "permission"})
+    covered = {}
+    for k, w in (before or {}).items():
+        if not isinstance(w, dict) or w.get("disabled"):
+            continue
+        rst = w.get("reset") or None
+        expired = bool(rst and before_at is not None and rst <= int(before_at) + RESET_JITTER_SECONDS)
+        unstarted_null = (w.get("unit") == "fraction" and w.get("remaining") == 1 and not rst)
+        if k in sigs or k in flt or (broad and (expired or unstarted_null)):
+            ent = {
+                "before_reset": rst,
+                "dur": inferred_window_seconds(w),
+                "floating": k in flt,
+            }
+            lr = lr_map.get(k)
+            if isinstance(lr, int) and not isinstance(lr, bool) and lr > 0:
+                ent["logical_reset"] = int(lr)
+            covered[k] = ent
+    return covered
+
+
+def _action_covered_windows(action_row):
+    ctx = (action_row.get("context") if isinstance(action_row, dict) else None) or {}
+    explicit = ctx.get("covered_windows")
+    if isinstance(explicit, dict) and explicit:
+        return explicit
+    before = ctx.get("before") if isinstance(ctx.get("before"), dict) else {}
+    signals = ctx.get("signals") or ()
+    floating = ctx.get("floating_windows") if isinstance(ctx.get("floating_windows"), dict) else {}
+    before_at = ctx.get("before_at") or action_row.get("attempted_at") or action_row.get("created_at")
+    lr_map = ctx.get("logical_resets") if isinstance(ctx.get("logical_resets"), dict) else None
+    cov = _build_covered_windows(before, signals, floating, before_at, logical_resets=lr_map)
+    for k, rst in floating.items():
+        ent = cov.setdefault(k, {"before_reset": rst, "dur": inferred_window_seconds(before.get(k)), "floating": True})
+        if isinstance(lr_map, dict) and k in lr_map and "logical_reset" not in ent:
+            lr = lr_map[k]
+            if isinstance(lr, int) and not isinstance(lr, bool) and lr > 0:
+                ent["logical_reset"] = int(lr)
+    return cov
+
+
+def anchor_proves_new_cycle(
+    anchor_info,
+    cur_win,
+    sample_at,
+    *,
+    att,
+    cycle_boundary=None,
+    dur=0,
+    is_floating=False,
+):
+    """Single source of truth proving an anchor represents a real consumed successor cycle
+ established strictly after `att`/`cycle_boundary`, and `cur_win` at `sample_at` is an
+ independent new early reset before that successor's deadline."""
+    if not isinstance(anchor_info, dict) or not anchor_info.get("consumed"):
+        return False
+    anc_rst = int(anchor_info.get("reset") or 0)
+    anc_consumed_at = int(anchor_info.get("consumed_at") or 0)
+    if not (anc_rst > 0 and anc_consumed_at > int(att)):
+        return False
+    if not (int(sample_at) > anc_consumed_at and int(sample_at) < anc_rst - 60):
+        return False
+    ref_prev = max(int(att), int(cycle_boundary or 0))
+    if anc_rst <= ref_prev + RESET_JITTER_SECONDS:
+        return False
+    eff_dur = int(anchor_info.get("dur") or dur or inferred_window_seconds(cur_win) or 0)
+    if eff_dur <= 0 or (anc_rst - eff_dur) < (ref_prev - 300):
+        return False
+    raw_min_rem = anchor_info.get("min_remaining")
+    anc_min_rem = (
+        float(raw_min_rem)
+        if isinstance(raw_min_rem, (int, float)) and not isinstance(raw_min_rem, bool)
+        else None
+    )
+    raw_samples = anchor_info.get("consumed_samples")
+    anc_samples = (
+        int(raw_samples)
+        if isinstance(raw_samples, int) and not isinstance(raw_samples, bool)
+        else (1 if anchor_info.get("consumed") else 0)
+    )
+    if not ((anc_min_rem is not None and anc_min_rem <= 0.95) or anc_samples >= 2):
+        return False
+    cur_rst = (cur_win.get("reset") or None) if isinstance(cur_win, dict) else None
+    if not cur_rst:
+        return True
+    if int(cur_rst) > anc_rst + RESET_JITTER_SECONDS:
+        return True
+    if is_floating and int(cur_rst) > anc_rst + ANCHOR_JITTER_SECONDS:
+        return True
+    return False
+
+
+def action_blocked_by_uncertain(
+    act, wkey, cur_win, sample_at, ep_info=None, *, is_floating=False, anchor_info=None,
+):
+    """True iff ambiguous/uncertain wake action `act` still covers `wkey`'s current logical cycle."""
+    if not _action_ambiguous_block(act, wkey):
+        return False
+    cur_rst = (cur_win.get("reset") or None) if isinstance(cur_win, dict) else None
+    ep_start = int(ep_info["start"]) if isinstance(ep_info, dict) and isinstance(ep_info.get("start"), int) else None
+    ctx = (act.get("context") if isinstance(act, dict) else None) or {}
+    claimed_list = normalize_claimed_resets(ctx.get("claimed_resets")).get(wkey) or []
+    cov = _action_covered_windows(act).get(wkey)
+    if not cov and not claimed_list:
+        return False
+    att = int(act.get("attempted_at") or act.get("created_at") or 0)
+    b_rst = (cov.get("before_reset") or None) if isinstance(cov, dict) else None
+    dur = int((cov.get("dur") if isinstance(cov, dict) else 0) or inferred_window_seconds(cur_win) or 18000)
+    was_floating = bool(cov.get("floating")) if isinstance(cov, dict) else False
+    raw_lr = cov.get("logical_reset") if isinstance(cov, dict) else None
+    if not (isinstance(raw_lr, int) and not isinstance(raw_lr, bool) and raw_lr > 0):
+        lr_ctx = ctx.get("logical_resets") if isinstance(ctx.get("logical_resets"), dict) else {}
+        raw_lr = lr_ctx.get(wkey)
+    logical_rst = int(raw_lr) if isinstance(raw_lr, int) and not isinstance(raw_lr, bool) and raw_lr > 0 else None
+    cycle_boundary = None
+    if claimed_list and claimed_list[-1] <= att + RESET_JITTER_SECONDS:
+        cycle_boundary = int(claimed_list[-1])
+    elif logical_rst is not None and logical_rst <= att + RESET_JITTER_SECONDS:
+        cycle_boundary = int(logical_rst)
+    elif b_rst is not None and b_rst <= att + RESET_JITTER_SECONDS:
+        cycle_boundary = int(b_rst)
+    if anchor_proves_new_cycle(
+        anchor_info, cur_win, sample_at,
+        att=att, cycle_boundary=cycle_boundary, dur=dur, is_floating=is_floating,
+    ):
+        return False
+    if cycle_boundary is not None:
+        if sample_at < cycle_boundary + dur - 60 and (
+            is_floating
+            or not cur_rst
+            or cur_rst <= cycle_boundary + RESET_JITTER_SECONDS
+            or (b_rst is not None and b_rst > att + RESET_JITTER_SECONDS and abs(cur_rst - b_rst) <= RESET_JITTER_SECONDS)
+        ):
+            return True
+    elif was_floating:
+        if is_floating and ((ep_start is not None and att >= ep_start) or (sample_at - att < 1800)):
+            return True
+    elif b_rst is None:
+        if (is_floating or not cur_rst) and sample_at - att < max(1800, dur - 60):
+            return True
+    return False
+
+
+def window_blocked_by_uncertain(
+    wkey, cur_win, sample_at, pool_actions, ep_info=None, *, is_floating=False, anchor_info=None,
+):
+    return any(
+        action_blocked_by_uncertain(
+            act, wkey, cur_win, sample_at, ep_info, is_floating=is_floating, anchor_info=anchor_info,
+        )
+        for act in (pool_actions or ())
+    )
+
+
+def _count_action_in_rolling_budget(row):
+    """True when an action counts toward the automatic floating 30-minute rolling wake cap."""
+    ctx = (row.get("context") if isinstance(row, dict) else None) or {}
+    if not ctx.get("floating_windows"):
+        return False
+    sigs = set(ctx.get("signals") or ())
+    if sigs & {"manual", "redeemed"}:
+        return False
+    state = row.get("state")
+    outcome = row.get("outcome") or ""
+    if state in ("dispatching", "observe"):
+        return outcome not in ("failed", "invalid_model")
+    if state == "done":
+        return outcome in ("sent", "uncertain", "unstarted_retry", "unstarted_limit")
+    if state == "closed":
+        if outcome == "unstarted_retry":
+            return True
+        return _is_closed_attempted_wake(row)
+    return False
 
 
 def _account_fast_poll(account):
@@ -435,7 +791,10 @@ class Cycle:
         self.split_brain = False
         self.probe_due = None
         self.floating_episodes = {}
+        self.prev_snap = None
+        self.prev_obs_at = None
         self._covered_pending = None
+        self._reading_snap = None
 
     def refresh_pending_catalog(self):
         if any(g.get("catalog_pending") for g in self.snap["groups"].values()):
@@ -489,13 +848,18 @@ class Cycle:
         mem_covered = raw_cov if reason in ("after_wake", "after_probe") else None
         snap = self.client.read()
         at = self.clock()
+        obs_at = snapshot_observed_at(snap, at)
         pinned = self.a["identity"] or {}
         who = verified_identity(self.a["provider"], snap, pinned)
         self.last_read_identity = who
         self.last_read_email = snap.get("email") or ""
         attach_prices(self.a["provider"], snap, self.book)
         self.targets = target_groups(self.a["provider"], self.a["targets"], snap["groups"])
-        with self.db.transaction():
+        pending_global_alerts = []
+        self._reading_snap = snap
+        with ExitStack() as read_stack:
+            read_stack.callback(setattr, self, "_reading_snap", None)
+            read_stack.enter_context(self.db.transaction())
             previous = one(self.db, "SELECT * FROM snapshots WHERE id=%s", (self.a["last_snapshot"],))
             old_sid = previous["id"] if previous else None
             old_had_models = bool(previous and isinstance(previous.get("data"), dict) and "models" in previous["data"])
@@ -503,37 +867,88 @@ class Cycle:
                 previous = None
             prev_snap = previous["data"] if previous else None
             prev_at = previous["at"] if previous else None
+            prev_obs_at = snapshot_observed_at(prev_snap, prev_at) if prev_snap is not None else None
+            self.prev_snap = prev_snap
+            self.prev_obs_at = prev_obs_at
             if (self.a["provider"] == "antigravity" and prev_snap is not None
                     and snap.get("plan_from_cache") and callable(getattr(self.client, "refresh_plan", None))):
                 prelim = detect_unexpected_reset("antigravity", prev_snap, snap, prev_at, at)
                 if prelim and prelim["kind"] == "unexpected_reset":
                     self.client.refresh_plan(snap)
-            if self.a["provider"] == "antigravity" and self.a["wake"]:
-                self.floating_episodes = self._floating_episodes(prev_snap or {}, snap, at)
-                if self.floating_episodes:
-                    snap["floating_episodes"] = self.floating_episodes
-                if prev_snap:
-                    until = self._replica_watch_deadline(prev_snap, snap, prev_at, at)
-                    if until > at:
-                        snap["replica_watch_until"] = until
             prev_obs_map = (prev_snap or {}).get("window_obs")
             covered_pending = _merge_covered_pending(mem_covered, self._load_covered_pending((prev_obs_map,)))
             prev_changes, next_obs, obs_meta = analyze_snapshot_transition(
                 prev_snap or {}, snap, prev_at if prev_at is not None else at, at,
                 provider=self.a["provider"], covered_pending=covered_pending,
             )
+            # Stamp first-jump local origin classification (card/plan/unverified) on newly staged
+            # pending_advance entries before snap persistence and pass the single transition result to probe.
+            if prev_snap is not None and next_obs:
+                prev_obs_d = prev_obs_map if isinstance(prev_obs_map, dict) else {}
+                has_new_pa = any(
+                    isinstance(g_o, dict) and isinstance(g_o.get("pending_advance"), dict)
+                    and any(
+                        k not in ((prev_obs_d.get(gn) or {}).get("pending_advance") or {})
+                        for k in g_o["pending_advance"]
+                    )
+                    for gn, g_o in next_obs.items()
+                )
+                if has_new_pa:
+                    recent_red_pa = False
+                    if self.a["provider"] in ("codex", "claude") and prev_at is not None and self.gen:
+                        recent_red_pa = bool(
+                            one(
+                                self.db,
+                                """SELECT 1 AS ok FROM actions WHERE account=%s AND generation=%s
+                                   AND kind='redeem' AND (state='dispatching' OR state='verify'
+                                       OR outcome IN ('reset','alreadyRedeemed','already_used','observed_redeemed'))
+                                   AND COALESCE(attempted_at,created_at) BETWEEN %s AND %s LIMIT 1""",
+                                (self.name, self.gen, prev_at - 60, at),
+                            )
+                        )
+                    annotate_pending_advance_origins(
+                        self.a["provider"], prev_snap, snap, prev_at, at, next_obs,
+                        recent_scheduler_redeem=recent_red_pa,
+                    )
+                    pa_evs = obs_meta.get("pending_advance_events")
+                    if isinstance(pa_evs, dict):
+                        for gn, g_o in next_obs.items():
+                            pa_m = g_o.get("pending_advance") if isinstance(g_o, dict) else None
+                            ev_g = pa_evs.get(gn) if isinstance(pa_evs.get(gn), dict) else None
+                            if isinstance(pa_m, dict) and isinstance(ev_g, dict):
+                                for pk, p_ent in pa_m.items():
+                                    if isinstance(p_ent, dict) and p_ent.get("origin_kind") and isinstance(ev_g.get(pk), dict):
+                                        ev_g[pk]["origin_kind"] = p_ent["origin_kind"]
             self._unmasked_suppressed = dict(obs_meta.get("unmasked_suppressed") or {})
             if next_obs:
                 snap["window_obs"] = next_obs
+            self.floating_episodes = {}
+            if self.a["wake"]:
+                self.floating_episodes = self._floating_episodes(prev_snap or {}, snap, obs_at, prev_at=prev_obs_at)
+                if self.floating_episodes:
+                    snap["floating_episodes"] = self.floating_episodes
+                if prev_snap:
+                    until = self._replica_watch_deadline(prev_snap, snap, prev_obs_at, obs_at)
+                    if until > at:
+                        snap["replica_watch_until"] = until
             # Prepare the wave before taking a row lock or publishing the new scalars.
             # Two simultaneous recoveries can both clear min_reset_at on the new pool.
             skip_probe = read_only and (
                 not self.a.get("enabled")
                 or self.a.get("status") in ("unavailable", "needs_login", "identity_mismatch")
             )
-            self.probe_due = None if skip_probe else on_snapshot_recorded(
-                self.db, dict(self.a, generation=self.gen, identity=who), prev_snap, snap, prev_at, at
-            )
+            with defer_confirmed_alerts() as deferred_alerts:
+                self.probe_due = None if skip_probe else _call_on_snapshot_recorded(
+                    self.db, dict(self.a, generation=self.gen, identity=who), prev_snap, snap, prev_at, at,
+                    transition_result=(prev_changes, next_obs, obs_meta),
+                    covered_pending=covered_pending,
+                )
+                if deferred_alerts:
+                    if callable(getattr(self.db, "on_commit", None)):
+                        alerts_batch = list(deferred_alerts)
+                        on_commit(self.db, lambda evs=alerts_batch: dispatch_confirmed_alerts(self.db, evs))
+                    else:
+                        pending_global_alerts.extend(deferred_alerts)
             self.split_brain = bool(snap.get("replica_watch_until", 0) > at)
             sid = one(self.db, """INSERT INTO snapshots(account,generation,at,reason,data)
                       VALUES(%s,%s,%s,%s,%s) RETURNING id""",
@@ -542,27 +957,28 @@ class Cycle:
                 transition_account_generation(
                     self.db, self.name, self.a["provider"], self.a["generation"], self.gen, pinned=pinned, who=who,
                 )
-            plan_tag, prio, min_reset = snapshot_summary_fields(
-                self.a["provider"], snap, at, targets=self.a["targets"], wake=self.a["wake"], redeem=self.a["redeem"]
+            plan_tag, prio, min_reset, probe_reset = snapshot_probe_summary(
+                self.a["provider"], snap, at,
+                targets=self.a["targets"], wake=self.a["wake"], redeem=self.a["redeem"], observed_at=obs_at,
             )
             orig_status = self.a.get("status")
             keep_halted = read_only and orig_status in ("unavailable", "needs_login", "identity_mismatch")
             if keep_halted:
                 self.db.execute(
                     """UPDATE accounts SET status=%s,generation=%s,identity=%s,plan_tag=%s,probe_priority=NULL,
-                       min_reset_at=%s,last_snapshot=%s,last_seen=%s WHERE name=%s""",
-                    (orig_status, self.gen, Jsonb(who), plan_tag, min_reset, sid, at, self.name),
+                       min_reset_at=%s,probe_reset_at=%s,last_snapshot=%s,last_seen=%s WHERE name=%s""",
+                    (orig_status, self.gen, Jsonb(who), plan_tag, min_reset, probe_reset, sid, at, self.name),
                 )
             else:
                 self.db.execute("""UPDATE accounts SET generation=%s,identity=%s,plan_tag=%s,probe_priority=%s,min_reset_at=%s,
-                                last_snapshot=%s,last_seen=%s,status='ready',error=NULL,failures=0 WHERE name=%s""",
-                                (self.gen, Jsonb(who), plan_tag, prio, min_reset, sid, at, self.name))
+                                probe_reset_at=%s,last_snapshot=%s,last_seen=%s,status='ready',error=NULL,failures=0 WHERE name=%s""",
+                                (self.gen, Jsonb(who), plan_tag, prio, min_reset, probe_reset, sid, at, self.name))
             if old_sid is not None and old_sid != sid and old_had_models:
                 strip_superseded_models(self.db, old_sid)
             self.a.update(
                 generation=self.gen, identity=who, plan_tag=plan_tag,
                 probe_priority=None if keep_halted else prio,
-                min_reset_at=min_reset, last_snapshot=sid, last_seen=at,
+                min_reset_at=min_reset, probe_reset_at=probe_reset, last_snapshot=sid, last_seen=at,
                 status=orig_status if keep_halted else "ready",
             )
             _seed_wake_models(self.db, self.a, self.targets, snap, at)
@@ -580,7 +996,9 @@ class Cycle:
                            AND reason<>'manual_check' AND id<%s ORDER BY id DESC LIMIT 1""",
                         (self.name, self.gen, sid),
                     )
+                queued_in_read = {}
                 if baseline and self.a["wake"]:
+                    base_meta = None
                     if baseline is previous:
                         changes = prev_changes
                     else:
@@ -592,18 +1010,27 @@ class Cycle:
                         for gname in set(prev_obs_map or ()) | set(next_obs or ()):
                             po = prev_obs_map.get(gname) if isinstance(prev_obs_map, dict) and isinstance(prev_obs_map.get(gname), dict) else {}
                             no = next_obs.get(gname) if isinstance(next_obs, dict) and isinstance(next_obs.get(gname), dict) else {}
-                            ent = dict(po)
+                            ent = {k: v for k, v in po.items() if k != "anchored"}
                             for sec in ("suppressed_empty", "suppressed_unmask"):
                                 ps = po.get(sec) if isinstance(po.get(sec), dict) else {}
                                 ns = no.get(sec) if isinstance(no.get(sec), dict) else {}
                                 if ps or ns:
                                     ent[sec] = {**ps, **ns}
+                            # Never pull active anchors first discovered during manual_check or the current
+                            # poll back into baseline comparison; only carry wake-confirmed anchors.
+                            pa = po.get("anchored") if isinstance(po.get("anchored"), dict) else {}
+                            wake_anc = {
+                                wk: dict(av) for wk, av in pa.items()
+                                if isinstance(av, dict) and av.get("source") == "wake"
+                            }
+                            if wake_anc:
+                                ent["anchored"] = wake_anc
                             if ent:
                                 base_override[gname] = ent
                         base_changes, _, base_meta = analyze_snapshot_transition(
                             baseline["data"], snap, baseline["at"], at,
                             provider=self.a["provider"],
-                            prev_obs_override=base_override or prev_obs_map,
+                            prev_obs_override=base_override,
                             covered_pending=base_covered,
                         )
                         changes = {g: list(sigs) for g, sigs in base_changes.items()}
@@ -619,6 +1046,22 @@ class Cycle:
                             self._unmasked_suppressed[bg] = sorted(
                                 set(self._unmasked_suppressed.get(bg) or ()) | set(bkeys)
                             )
+                    confirmed_pa_resets = {}
+                    for meta_src in (obs_meta, base_meta):
+                        if not isinstance(meta_src, dict):
+                            continue
+                        pa_evs_m = meta_src.get("pending_advance_events")
+                        if not isinstance(pa_evs_m, dict):
+                            continue
+                        for gn, ev_g in pa_evs_m.items():
+                            if not isinstance(ev_g, dict):
+                                continue
+                            for pk, ev_p in ev_g.items():
+                                if (isinstance(ev_p, dict) and ev_p.get("status") == "confirmed_early"
+                                        and isinstance(ev_p.get("old_reset"), int)
+                                        and not isinstance(ev_p.get("old_reset"), bool)
+                                        and ev_p["old_reset"] > 0):
+                                    confirmed_pa_resets.setdefault(gn, {})[pk] = int(ev_p["old_reset"])
                     for group, signals in changes.items():
                         if group in self.targets:
                             base_wins = ((baseline["data"].get("groups") or {}).get(group) or {}).get("windows") or {}
@@ -627,23 +1070,58 @@ class Cycle:
                             for wk in base_wins.keys() & prev_wins.keys():
                                 b_rst = (base_wins[wk] or {}).get("reset") or 0
                                 p_rst = (prev_wins[wk] or {}).get("reset") or 0
-                                if b_rst and p_rst and b_rst <= at and p_rst <= at and p_rst > b_rst + RESET_JITTER_SECONDS:
+                                if b_rst and p_rst and b_rst <= obs_at and p_rst <= obs_at and p_rst > b_rst + RESET_JITTER_SECONDS:
                                     old_windows[wk] = prev_wins[wk]
                             cur_windows = (snap["groups"].get(group) or {}).get("windows") or {}
                             g_obs = (snap.get("window_obs") or {}).get(group) or {}
                             known_wins = g_obs.get("known_windows") if isinstance(g_obs.get("known_windows"), dict) else {}
+                            anchored = g_obs.get("anchored") if isinstance(g_obs.get("anchored"), dict) else {}
                             fb_wins = {**known_wins, **old_windows}
-                            fresh = self.new_signals(group, signals, old_windows, at)
-                            fresh = [k for k in fresh if k not in settled.get(group, ())]
-                            fresh = wake_signals(
-                                self.a.get("window_modes"), group, cur_windows, fresh, fallback_windows=fb_wins,
+                            cand = [k for k in signals if k not in settled.get(group, ())]
+                            cand = wake_signals(
+                                self.a.get("window_modes"), group, cur_windows, cand, fallback_windows=fb_wins,
                             )
+                            fresh = self._unclaimed_signals(group, cand, old_windows, obs_at)
                             if fresh:
+                                claim_resets = {
+                                    sig: int(old_windows[sig]["reset"])
+                                    for sig in fresh
+                                    if (old_windows.get(sig) or {}).get("reset")
+                                    and int(old_windows[sig]["reset"]) <= obs_at
+                                }
+                                pa_group_lr = confirmed_pa_resets.get(group) or {}
+                                logical_resets = {
+                                    sig: int(pa_group_lr[sig])
+                                    for sig in fresh
+                                    if sig in pa_group_lr
+                                }
                                 required = sorted(
                                     {k for k, w in old_windows.items() if not w["disabled"]}
                                     | {k for k, w in cur_windows.items() if not w["disabled"]}
                                 )
-                                self.queue_wake(group, fresh, required, sid, at, windows=cur_windows, known_windows=known_wins)
+                                base_grp = ((baseline["data"].get("groups") or {}).get(group) or {})
+                                prev_grp = (((prev_snap or {}).get("groups") or {}).get(group) or {})
+                                cur_grp = (snap["groups"].get(group) or {})
+                                spend_cleared = bool(
+                                    (base_grp.get("spend_blocked") or prev_grp.get("spend_blocked"))
+                                    and not cur_grp.get("spend_blocked")
+                                )
+                                blocked_wins = {
+                                    bw for bw in (base_grp.get("blocked_window"), prev_grp.get("blocked_window"))
+                                    if isinstance(bw, str) and bw in cur_windows
+                                }
+                                queued = self.queue_wake(
+                                    group, fresh, required, sid, at,
+                                    windows=cur_windows, known_windows=known_wins,
+                                    obs_at=obs_at, prev_windows=prev_wins, prev_at=prev_obs_at, anchored=anchored,
+                                    claim_resets=claim_resets, spend_cleared=spend_cleared,
+                                    logical_resets=logical_resets or None,
+                                    blocked_windows=blocked_wins or None,
+                                )
+                                if queued:
+                                    accepted = list(queued) if isinstance(queued, (list, tuple, set)) else fresh
+                                    self._claim_signals(group, accepted, old_windows, obs_at)
+                                    queued_in_read.setdefault(group, set()).update(accepted)
                     if baseline["data"].get("card_details") and is_card_redemption_reset(
                         self.a["provider"], baseline["data"], snap, baseline["at"], at
                     ):
@@ -657,13 +1135,19 @@ class Cycle:
                             )
                             self.queue_wake(gkey, ["redeemed"], required, sid, at)
                 if self.a["wake"]:
-                    self.queue_unstarted_windows(snap, sid, at, is_initial=baseline is None)
+                    self.queue_unstarted_windows(
+                        snap, sid, at, is_initial=baseline is None, already_queued=queued_in_read,
+                        prev_snap=prev_snap, prev_at=prev_obs_at, obs_at=obs_at,
+                    )
                 if self.a["provider"] == "claude":
                     self.queue_claude_grants(snap, at)
                 else:
                     self.queue_cards(snap, at, sid=sid)
+            if self.a["wake"] and not keep_halted:
+                self._sync_episode_wait_reasons(snap, sid, at, obs_at)
             if self.a["provider"] != "claude":
                 self.verify_redemptions(snap, sid, at)
+        dispatch_confirmed_alerts(self.db, pending_global_alerts)
         self.depleting = None
         if prev_snap and self.a.get("smart_redeem") and self.a["redeem"] and _codex_group_key(prev_snap) == _codex_group_key(snap):
             old, new = _smart_windows(prev_snap), _smart_windows(snap)
@@ -678,40 +1162,371 @@ class Cycle:
                 logging.warning("Card expiry alert hook failed for %s: %s", self.name, type(err).__name__)
         return snap
 
-    def _floating_episodes(self, previous, current, at):
+    @staticmethod
+    def _is_stationary_locked(prev_win, cur_win, prev_at, at):
+        """True when a reset timestamp stayed anchored across >=15s, proving it is locked rather than floating."""
+        if prev_at is None or at - int(prev_at) < 15 or not isinstance(prev_win, dict) or not isinstance(cur_win, dict):
+            return False
+        old_rst = prev_win.get("reset")
+        new_rst = cur_win.get("reset")
+        return bool(
+            type(old_rst) is int
+            and type(new_rst) is int
+            and new_rst > at
+            and abs(new_rst - old_rst) <= FLOATING_LOCK_JITTER_SECONDS
+        )
+
+    def _floating_deadlines(
+        self, group, windows, at, *, fallback_windows=None, prev_windows=None, prev_at=None, anchored=None,
+        apply_mode=True,
+    ):
+        idle = unstarted_deadlines(self.a["provider"], windows or {}, at)
+        if not idle:
+            return {}
+        if isinstance(anchored, dict) and anchored:
+            filtered_anc = {}
+            for k, v in idle.items():
+                anc = anchored.get(k)
+                cur_rst = (windows or {}).get(k, {}).get("reset")
+                if (isinstance(anc, dict) and anc.get("source") == "wake"
+                        and at < int(anc.get("reset") or 0)
+                        and type(cur_rst) is int
+                        and abs(cur_rst - int(anc["reset"])) <= ANCHOR_JITTER_SECONDS):
+                    continue
+                filtered_anc[k] = v
+            idle = filtered_anc
+            if not idle:
+                return {}
+        if prev_windows is not None and prev_at is not None:
+            idle = {
+                k: v for k, v in idle.items()
+                if not self._is_stationary_locked(prev_windows.get(k), (windows or {}).get(k), prev_at, at)
+            }
+            if not idle:
+                return {}
+        if not apply_mode:
+            return idle
+        kept = set(wake_signals(
+            self.a.get("window_modes"), group, windows or {}, list(idle), fallback_windows=fallback_windows,
+        ))
+        return {k: v for k, v in idle.items() if k in kept}
+
+    def _floating_episodes(self, previous, current, at, *, prev_at=None):
         episodes = {}
+        cur_groups = (current.get("groups") if isinstance(current, dict) else None) or {}
+        prev_groups = (previous.get("groups") if isinstance(previous, dict) else None) or {}
+        prev_all_eps = (previous.get("floating_episodes") if isinstance(previous, dict) else None) or {}
+        prev_plan = str(previous.get("plan") or "").strip().casefold() if isinstance(previous, dict) else ""
+        cur_plan = str(current.get("plan") or "").strip().casefold() if isinstance(current, dict) else ""
+        top_plan_changed = bool(prev_plan and cur_plan and prev_plan != cur_plan)
+        configured_targets = self.a.get("targets")
+
         for group in self.targets:
-            old = previous.get("floating_episodes", {}).get(group, {})
-            clear_since = old.get("clear_since")
-            windows = current["groups"].get(group, {}).get("windows", {})
-            if unstarted_deadlines("antigravity", windows, at):
-                ongoing = clear_since is None or at - clear_since < 1800
-                episodes[group] = dict(old) if old and ongoing else {"start": at}
-                episodes[group].pop("clear_since", None)
-            elif old and (clear_since is None or at - clear_since < 1800):
-                episodes[group] = dict(old, clear_since=at if clear_since is None else clear_since)
+            if group not in cur_groups:
+                continue
+            windows = (cur_groups.get(group) or {}).get("windows") or {}
+            prev_wins = (prev_groups.get(group) or {}).get("windows") or {}
+            old_gp = str((prev_groups.get(group) or {}).get("plan") or "").strip().casefold()
+            cur_gp = str((cur_groups.get(group) or {}).get("plan") or "").strip().casefold()
+            group_plan_changed = top_plan_changed or bool(old_gp and cur_gp and old_gp != cur_gp)
+            g_obs = (current.get("window_obs") or {}).get(group) or {}
+            known_wins = g_obs.get("known_windows") if isinstance(g_obs.get("known_windows"), dict) else {}
+            anchored = g_obs.get("anchored") if isinstance(g_obs.get("anchored"), dict) else {}
+            fb_wins = {**known_wins, **prev_wins}
+            cur_floating = self._floating_deadlines(
+                group, windows, at,
+                fallback_windows=fb_wins, prev_windows=prev_wins, prev_at=prev_at, anchored=anchored,
+            )
+            prev_ep_map = _normalize_floating_group_episodes(
+                prev_all_eps.get(group),
+                set(windows) | set(prev_wins),
+            )
+            group_eps = {}
+            for k in sorted(set(cur_floating) | set(prev_ep_map)):
+                old = prev_ep_map.get(k)
+                clear_since = old.get("clear_since") if old else None
+                settled_attempt = int(old.get("settled_attempt") or 0) if old else 0
+                settled_at = int(old.get("settled_at") or 0) if old else 0
+                limit_attempt = int(old.get("limit_attempt") or 0) if old else 0
+                quiet_limit = SETTLED_THIRD_ATTEMPT_QUIET_SECONDS if settled_attempt >= 3 else 1800
+                if k in cur_floating:
+                    if not old:
+                        group_eps[k] = {"start": at}
+                    elif clear_since is not None and at - clear_since >= quiet_limit:
+                        group_eps[k] = {"start": at}
+                    elif settled_attempt >= 3:
+                        # Separate continuous split-brain flapping from an independent sustained floating reset:
+                        # a real reset that first appears <600s after attempt-3 lock stays continuously floating
+                        # without bouncing back to a non-floating/stale shard, unlocking cleanly.
+                        reappear_since = old.get("reappear_since")
+                        if not isinstance(reappear_since, int) or isinstance(reappear_since, bool):
+                            reappear_since = at
+                        if (at - reappear_since >= SETTLED_THIRD_ATTEMPT_STABLE_FLOATING_SECONDS
+                                and (not settled_at or at - settled_at >= SETTLED_THIRD_ATTEMPT_QUIET_SECONDS)):
+                            new_ep = {"start": at}
+                            pp = old.get("pending_probe")
+                            if isinstance(pp, dict):
+                                pp_at = int(pp.get("at") or 0) if isinstance(pp.get("at"), int) and not isinstance(pp.get("at"), bool) else 0
+                                raw_exp = pp.get("expires_at")
+                                pp_exp = int(raw_exp) if isinstance(raw_exp, int) and not isinstance(raw_exp, bool) else (pp_at + PENDING_PROBE_MAX_AGE_SECONDS if pp_at else 0)
+                                pp_orig_rst = pp.get("expected_reset")
+                                if pp_orig_rst is None and isinstance(pp.get("window"), dict):
+                                    pp_orig_rst = pp["window"].get("expected_reset")
+                                pp_gen = str(pp.get("generation") or "")
+                                pp_valid = (
+                                    pp_at > 0 and pp_at <= at <= pp_exp
+                                    and not (isinstance(pp_orig_rst, int) and not isinstance(pp_orig_rst, bool) and at >= pp_orig_rst)
+                                    and not (pp_gen and self.gen and pp_gen != self.gen)
+                                    and not (prev_at is not None and (at - prev_at) > PENDING_PROBE_MAX_AGE_SECONDS)
+                                )
+                                if pp_valid:
+                                    new_ep["promoted_probe"] = dict(pp)
+                            group_eps[k] = new_ep
+                        else:
+                            ent = dict(old)
+                            ent.pop("clear_since", None)
+                            ent.pop("missing_since", None)
+                            ent.pop("promoted_probe", None)
+                            ent["reappear_since"] = reappear_since
+                            group_eps[k] = ent
+                    elif anchor_proves_new_cycle(
+                        anchored.get(k), windows.get(k), at,
+                        att=int(old["start"]), cycle_boundary=int(old["start"]),
+                        dur=inferred_window_seconds(windows.get(k)), is_floating=True,
+                    ):
+                        # Independent reset after a verified locked+consumed successor cycle opens a new episode.
+                        group_eps[k] = {"start": at}
+                    else:
+                        ent = dict(old)
+                        ent.pop("clear_since", None)
+                        ent.pop("missing_since", None)
+                        ent.pop("reappear_since", None)
+                        ent.pop("pending_probe", None)
+                        ent.pop("promoted_probe", None)
+                        group_eps[k] = ent
+                elif old:
+                    cur_w = windows.get(k) if isinstance(windows.get(k), dict) else None
+                    if cur_w is None or cur_w.get("disabled"):
+                        # Temporarily omitted/disabled individual window preserves episode guards identically to group absence.
+                        if not group_plan_changed:
+                            raw_ms = old.get("missing_since")
+                            ms = int(raw_ms) if isinstance(raw_ms, int) and not isinstance(raw_ms, bool) else int(at)
+                            if at - ms <= WINDOW_OBS_TTL_SECONDS:
+                                ent = dict(old)
+                                ent["missing_since"] = ms
+                                ent.pop("promoted_probe", None)
+                                pp = ent.get("pending_probe")
+                                if isinstance(pp, dict):
+                                    pp_at = int(pp.get("at") or 0) if isinstance(pp.get("at"), int) and not isinstance(pp.get("at"), bool) else 0
+                                    raw_exp = pp.get("expires_at")
+                                    pp_exp = int(raw_exp) if isinstance(raw_exp, int) and not isinstance(raw_exp, bool) else (pp_at + PENDING_PROBE_MAX_AGE_SECONDS if pp_at else 0)
+                                    if pp_at <= 0 or at > pp_exp:
+                                        ent.pop("pending_probe", None)
+                                group_eps[k] = ent
+                        continue
+                    # Absorb late trustworthy lock evidence after an attempt-3 unstarted_limit so
+                    # real post-limit consumption/lock reuses the settled-attempt quiet & sustained-floating recovery
+                    # without weakening continuous 60s old-replica split-brain protection.
+                    ent = dict(old)
+                    ent.pop("missing_since", None)
+                    ent.pop("reappear_since", None)
+                    ent.pop("pending_probe", None)
+                    ent.pop("promoted_probe", None)
+                    ent.pop("wait_reason", None)
+                    ent.pop("wait_until", None)
+                    if settled_attempt < 3 and limit_attempt >= 3 and cur_w and not cur_w.get("disabled"):
+                        cur_rst = cur_w.get("reset")
+                        dur_k = inferred_window_seconds(cur_w)
+                        if type(cur_rst) is int and cur_rst > at and dur_k > 0:
+                            win_start = cur_rst - dur_k
+                            ep_start = int(old["start"])
+                            consumed = (
+                                cur_w.get("unit") == "fraction"
+                                and cur_w.get("remaining") is not None
+                                and cur_w["remaining"] < 0.999999
+                            )
+                            stationary = self._is_stationary_locked(prev_wins.get(k), cur_w, prev_at, at)
+                            if (ep_start - 30 <= win_start <= at + 15) and (consumed or stationary):
+                                settled_attempt = max(3, limit_attempt)
+                                settled_at = int(clear_since if clear_since is not None else at)
+                                quiet_limit = SETTLED_THIRD_ATTEMPT_QUIET_SECONDS
+                                ent["settled_attempt"] = settled_attempt
+                                ent["settled_at"] = settled_at
+                    if clear_since is None or at - clear_since < quiet_limit:
+                        ent["clear_since"] = at if clear_since is None else clear_since
+                        group_eps[k] = ent
+            if group_eps:
+                episodes[group] = group_eps
+
+        # Preserve floating episodes (start, limit_attempt, uncertain/settled guards) across
+        # temporarily absent model groups in both default (targets=None) and explicit target modes.
+        # Clear only when the user explicitly disabled the group, plan changed, or absence exceeds TTL.
+        if not top_plan_changed and isinstance(prev_all_eps, dict):
+            for group in sorted(set(prev_all_eps) - set(cur_groups)):
+                if configured_targets is not None and group not in self.targets:
+                    continue
+                prev_wins_m = (prev_groups.get(group) or {}).get("windows") or {}
+                prev_ep_m = _normalize_floating_group_episodes(prev_all_eps.get(group), set(prev_wins_m))
+                carried = {}
+                for k, old in prev_ep_m.items():
+                    raw_ms = old.get("missing_since")
+                    ms = int(raw_ms) if isinstance(raw_ms, int) and not isinstance(raw_ms, bool) else int(at)
+                    if at - ms > WINDOW_OBS_TTL_SECONDS:
+                        continue
+                    ent = dict(old)
+                    ent["missing_since"] = ms
+                    ent.pop("promoted_probe", None)
+                    pp = ent.get("pending_probe")
+                    if isinstance(pp, dict):
+                        pp_at = int(pp.get("at") or 0) if isinstance(pp.get("at"), int) and not isinstance(pp.get("at"), bool) else 0
+                        raw_exp = pp.get("expires_at")
+                        pp_exp = int(raw_exp) if isinstance(raw_exp, int) and not isinstance(raw_exp, bool) else (pp_at + PENDING_PROBE_MAX_AGE_SECONDS if pp_at else 0)
+                        if pp_at <= 0 or at > pp_exp:
+                            ent.pop("pending_probe", None)
+                    carried[k] = ent
+                if carried:
+                    episodes[group] = carried
         return episodes
+
+    def _sync_episode_wait_reasons(self, snap, sid, at, obs_at):
+        """Record explicit per-window wait_reason/wait_until on floating_episodes when waiting without a pending action."""
+        if not self.floating_episodes or not isinstance(snap, dict):
+            return
+        cur_groups = snap.get("groups") or {}
+        changed = False
+        for group, raw_ep in list(self.floating_episodes.items()):
+            if not isinstance(raw_ep, dict) or group not in cur_groups:
+                continue
+            ep_map = _normalize_floating_group_episodes(raw_ep, raw_ep.keys())
+            if not ep_map:
+                continue
+            cur_windows = (cur_groups.get(group) or {}).get("windows") or {}
+            g_obs = (snap.get("window_obs") or {}).get(group) or {}
+            anchored = g_obs.get("anchored") if isinstance(g_obs.get("anchored"), dict) else {}
+            active = one(
+                self.db,
+                """SELECT id, state, outcome, context FROM actions
+                   WHERE account=%s AND generation=%s AND kind='wake' AND target=%s
+                     AND state IN ('pending','dispatching','observe') ORDER BY id DESC LIMIT 1""",
+                (self.name, self.gen, group),
+            )
+            active_keys = set()
+            if active:
+                act_ctx = active.get("context") or {}
+                active_keys = (
+                    set(act_ctx.get("signals") or ())
+                    | set((act_ctx.get("floating_windows") or {}).keys())
+                    | set(_action_covered_windows(active).keys())
+                )
+            rolling_ts = None
+            pool_actions = None
+            for wkey, ep in ep_map.items():
+                old_wr = ep.get("wait_reason")
+                old_wu = ep.get("wait_until")
+                if "clear_since" in ep or "missing_since" in ep or wkey in active_keys:
+                    ep.pop("wait_reason", None)
+                    ep.pop("wait_until", None)
+                else:
+                    if rolling_ts is None:
+                        max_dur = max((inferred_window_seconds(w) for w in cur_windows.values()), default=18000)
+                        ep_starts = [int(e["start"]) for e in ep_map.values() if isinstance(e.get("start"), int)]
+                        hist_cut = min(
+                            int(at) - ROLLING_FLOATING_WAKE_WINDOW_SECONDS,
+                            int(at) - max(1800, max_dur),
+                            *ep_starts,
+                        )
+                        pool_actions = self._pool_wake_history(group, hist_cut)
+                        rolling_ts = self._rolling_floating_wakes(group, at, pool_actions=pool_actions)
+                    win_obj = cur_windows.get(wkey)
+                    uncertain_blk = bool(
+                        isinstance(win_obj, dict)
+                        and self._window_blocked_by_uncertain(
+                            wkey, win_obj, obs_at, pool_actions, ep,
+                            is_floating=True, anchor_info=anchored.get(wkey),
+                        )
+                    )
+                    limit_unsettled = int(ep.get("limit_attempt") or 0) >= 3 and int(ep.get("settled_attempt") or 0) < 3
+                    if uncertain_blk:
+                        ep["wait_reason"] = "uncertain_blocked"
+                        ep.pop("wait_until", None)
+                    elif limit_unsettled:
+                        ep["wait_reason"] = "limit_unsettled"
+                        ep.pop("wait_until", None)
+                    else:
+                        budget_until = (
+                            rolling_ts[ROLLING_FLOATING_WAKE_LIMIT - 1] + ROLLING_FLOATING_WAKE_WINDOW_SECONDS + 1
+                            if len(rolling_ts) >= ROLLING_FLOATING_WAKE_LIMIT else 0
+                        )
+                        reappear_until = (
+                            max(
+                                int(ep["reappear_since"]) + SETTLED_THIRD_ATTEMPT_STABLE_FLOATING_SECONDS,
+                                int(ep.get("settled_at") or 0) + SETTLED_THIRD_ATTEMPT_QUIET_SECONDS,
+                            )
+                            if int(ep.get("settled_attempt") or 0) >= 3 and isinstance(ep.get("reappear_since"), int)
+                            else 0
+                        )
+                        if budget_until > at and budget_until >= reappear_until:
+                            ep["wait_reason"] = "budget_limit"
+                            ep["wait_until"] = int(budget_until)
+                        elif reappear_until > at:
+                            ep["wait_reason"] = "split_brain_retry"
+                            ep["wait_until"] = int(reappear_until)
+                        else:
+                            ep.pop("wait_reason", None)
+                            ep.pop("wait_until", None)
+                if ep.get("wait_reason") != old_wr or ep.get("wait_until") != old_wu:
+                    changed = True
+            self.floating_episodes[group] = ep_map
+        if changed:
+            snap["floating_episodes"] = {g: dict(v) for g, v in self.floating_episodes.items()}
+            if sid:
+                self.db.execute(
+                    """UPDATE snapshots SET data=%s WHERE id=%s AND account=%s AND generation=%s
+                       AND id=(SELECT last_snapshot FROM accounts WHERE name=%s)""",
+                    (Jsonb(snap), sid, self.name, self.gen, self.name),
+                )
 
     def _replica_watch_deadline(self, previous, snap, prev_at, at):
         until = previous.get("replica_watch_until", 0)
+        provider = self.a["provider"]
         for group in self.targets:
             old = (previous["groups"].get(group) or {}).get("windows", {})
-            for key, win in (snap["groups"].get(group) or {}).get("windows", {}).items():
+            cur_wins = (snap["groups"].get(group) or {}).get("windows", {})
+            ep_map = _normalize_floating_group_episodes(
+                self.floating_episodes.get(group), set(cur_wins) | set(old),
+            )
+            for key, win in cur_wins.items():
                 before = old.get(key) or {}
                 new_reset = win.get("reset") or 0
                 old_reset = before.get("reset") or 0
                 if win["disabled"] or before.get("disabled") or min(new_reset, old_reset) <= at:
                     continue
                 regressed = new_reset + 300 < old_reset
-                beyond_placeholder = (is_floating_unstarted("antigravity", before, prev_at)
+                beyond_placeholder = (is_floating_unstarted(provider, before, prev_at)
                                       and new_reset > at + inferred_window_seconds(before) + 300)
                 if regressed or beyond_placeholder:
-                    episode = self.floating_episodes.get(group)
+                    ep = ep_map.get(key) or (ep_map.get("_legacy") if "_legacy" in ep_map else None)
                     fast = _account_fast_poll(self.a)
-                    deadline = episode["start"] + REPLICA_SYNC_WINDOW_SECONDS if episode else at + fast
+                    deadline = ep["start"] + REPLICA_SYNC_WINDOW_SECONDS if ep else at + fast
                     until = max(until, deadline)
                     break
         return until
+
+    def _unclaimed_signals(self, group, signals, old_windows, at):
+        fresh = []
+        for signal in signals:
+            reset = old_windows.get(signal, {}).get("reset")
+            if reset and reset <= at:
+                if window_reset_claimed(self.db, self.name, self.gen, group, signal, reset):
+                    continue
+            fresh.append(signal)
+        return fresh
+
+    def _claim_signals(self, group, signals, old_windows, at):
+        for signal in signals:
+            reset = old_windows.get(signal, {}).get("reset")
+            if reset and reset <= at:
+                claim_window_reset(self.db, self.name, self.gen, group, signal, reset)
 
     def new_signals(self, group, signals, old_windows, at):
         # A provider may show the same expired timestamp at 100%, then publish
@@ -725,40 +1540,372 @@ class Cycle:
             fresh.append(signal)
         return fresh
 
-    def queue_unstarted_windows(self, snap, sid, at, *, is_initial=False):
+    def _pool_wake_history(self, group, cutoff):
+        """Fetch floating/uncertain/attempted-closed wake actions without truncation by unrelated wakes."""
+        return self.db.execute(
+            """SELECT id, state, outcome, attempts, attempted_at, created_at, context
+               FROM actions
+               WHERE account=%s AND generation=%s AND kind='wake' AND target=%s
+                 AND (
+                     state IN ('dispatching','observe')
+                     OR (
+                         COALESCE(attempted_at, created_at) >= %s
+                         AND (
+                             (context ? 'floating_windows' AND context->'floating_windows' <> '{}'::jsonb)
+                             OR (state = 'done' AND outcome = 'uncertain')
+                             OR (state = 'closed' AND (
+                                 outcome IN ('sent','uncertain','unstarted_limit')
+                                 OR (COALESCE(attempts, 0) > 0 AND COALESCE(outcome,'') NOT IN (
+                                     'unstarted_retry','failed','invalid_model','retry_closed','mode_filtered','target_removed','disabled'
+                                 ))
+                             ))
+                         )
+                     )
+                 )
+               ORDER BY COALESCE(attempted_at, created_at) DESC, id DESC""",
+            (self.name, self.gen, group, int(cutoff)),
+        ).fetchall() or []
+
+    def _rolling_floating_wakes(self, group, at, *, pool_actions=None):
+        cutoff = int(at) - ROLLING_FLOATING_WAKE_WINDOW_SECONDS
+        if pool_actions is not None:
+            rows = pool_actions
+        else:
+            rows = self.db.execute(
+                """SELECT id, state, outcome, attempts, attempted_at, created_at, context
+                   FROM actions
+                   WHERE account=%s AND generation=%s AND kind='wake' AND target=%s
+                     AND context ? 'floating_windows' AND context->'floating_windows' <> '{}'::jsonb
+                     AND NOT (COALESCE(context->'signals', '[]'::jsonb) ?| ARRAY['manual','redeemed']::text[])
+                     AND (
+                         (state IN ('dispatching','observe') AND COALESCE(outcome,'') NOT IN ('failed','invalid_model'))
+                         OR (
+                             COALESCE(attempted_at, created_at) >= %s
+                             AND (
+                                 (state = 'done' AND outcome IN ('sent','uncertain','unstarted_retry','unstarted_limit'))
+                                 OR (state = 'closed' AND (
+                                     outcome IN ('sent','uncertain','unstarted_retry','unstarted_limit')
+                                     OR (COALESCE(attempts, 0) > 0 AND COALESCE(outcome,'') NOT IN (
+                                         'failed','invalid_model','retry_closed','mode_filtered','target_removed','disabled'
+                                     ))
+                                 ))
+                             )
+                         )
+                     )
+                   ORDER BY COALESCE(attempted_at, created_at) DESC, id DESC""",
+                (self.name, self.gen, group, cutoff),
+            ).fetchall() or []
+        ts_list = []
+        for r in rows:
+            if not _count_action_in_rolling_budget(r):
+                continue
+            ts = int(r.get("attempted_at") or r.get("created_at") or 0)
+            if r.get("state") in ("dispatching", "observe") or ts >= cutoff:
+                ts_list.append(ts)
+        ts_list.sort(reverse=True)
+        return ts_list
+
+    @staticmethod
+    def _window_blocked_by_uncertain(
+        wkey, cur_win, sample_at, pool_actions, ep_info=None, *, is_floating=False, anchor_info=None,
+    ):
+        return window_blocked_by_uncertain(
+            wkey, cur_win, sample_at, pool_actions, ep_info,
+            is_floating=is_floating, anchor_info=anchor_info,
+        )
+
+    def _authorize_wake_signals(
+        self, group, candidate_signals, windows, sample_at, at, *,
+        floating=None, physical_floating=None, blocked_windows=None,
+        is_bypass=False, check_rolling_budget=True,
+        default_ep_cutoff=None, spend_cleared=False, anchored=None,
+    ):
+        """Unified per-window wake authorization used by queue_wake() (new + merge) and wake_one()."""
+        raw_sigs = list(dict.fromkeys(candidate_signals or ()))
+        flt_map = dict(floating or {})
+        phys_flt_map = dict(flt_map if physical_floating is None else physical_floating)
+        blk_win_set = {w for w in (blocked_windows or ()) if isinstance(w, str)}
+        if not raw_sigs:
+            return {
+                "signals": [],
+                "non_flt": [],
+                "flt": [],
+                "retry_counts": {},
+                "first_retry_ts": {},
+                "budget_blocked": False,
+                "rolling_ts": [],
+            }
+        if is_bypass or windows is None:
+            flt_part = [s for s in raw_sigs if s in flt_map]
+            non_flt_part = [s for s in raw_sigs if s not in flt_map]
+            return {
+                "signals": raw_sigs,
+                "non_flt": non_flt_part,
+                "flt": flt_part,
+                "retry_counts": {k: 0 for k in flt_part},
+                "first_retry_ts": {},
+                "budget_blocked": False,
+                "rolling_ts": [],
+            }
+        rd_snap_ep = getattr(self, "_reading_snap", None)
+        cur_snap_ep = rd_snap_ep if isinstance(rd_snap_ep, dict) else (
+            self.snap if isinstance(getattr(self, "snap", None), dict) else {}
+        )
+        raw_group_ep = (getattr(self, "floating_episodes", None) or {}).get(group)
+        if not raw_group_ep:
+            raw_group_ep = (cur_snap_ep.get("floating_episodes") or {}).get(group)
+        ep_map = _normalize_floating_group_episodes(raw_group_ep, set(windows) | set(raw_sigs))
+        if anchored is None:
+            g_obs_a = (cur_snap_ep.get("window_obs") or {}).get(group) or {}
+            anchored = g_obs_a.get("anchored") if isinstance(g_obs_a.get("anchored"), dict) else {}
+        max_dur = max((inferred_window_seconds(w) for w in windows.values()), default=18000)
+        ep_starts = [int(ep["start"]) for ep in ep_map.values() if isinstance(ep.get("start"), int)]
+        hist_cutoff = min(
+            int(at) - ROLLING_FLOATING_WAKE_WINDOW_SECONDS,
+            int(at) - max(1800, max_dur),
+            *ep_starts,
+        )
+        pool_actions = self._pool_wake_history(group, hist_cutoff)
+        cooldown = max(300, int(self.a["poll_seconds"]))
+        model_ctx = {}
+
+        def _model_recovery_blocked(inv_rows):
+            if not inv_rows:
+                return False
+            if not model_ctx:
+                cfg_model = self.targets.get(group, "")
+                prior_model = (self.a.get("wake_models") or {}).get(group)
+                cur_snap = cur_snap_ep
+                cat_hash = str(cur_snap.get("catalog_hash") or "")
+                plan_tag = str(self.a.get("plan_tag") or cur_snap.get("plan") or "")
+                sel = resolve_wake_model(
+                    self.a["provider"], cfg_model, cur_snap.get("models") or [],
+                    group, (cur_snap.get("groups") or {}).get(group), prior=prior_model,
+                    now_ts=at, catalog_hash=cat_hash, plan_tag=plan_tag,
+                )
+                model_ctx["sel"] = sel
+                model_ctx["next_model"] = sel["model"] if sel else split_model_binding(cfg_model)[0]
+                model_ctx["active_rej"] = (
+                    _active_rejected(prior_model, now_ts=at, catalog_hash=cat_hash, plan_tag=plan_tag)
+                    if isinstance(prior_model, dict) else set()
+                )
+                model_ctx["has_models"] = bool(cur_snap.get("models"))
+            nm = model_ctx["next_model"]
+            if nm and nm in model_ctx["active_rej"]:
+                return True
+            if model_ctx["sel"] is None and model_ctx["has_models"]:
+                return True
+            if len(inv_rows) >= 8:
+                return True
+            same_inv = [r for r in inv_rows if nm and (r.get("context") or {}).get("model") == nm]
+            if len(same_inv) >= 3:
+                return True
+            return any(
+                int(r.get("attempted_at") or r.get("created_at") or 0) > at - cooldown
+                for r in (same_inv if nm else inv_rows)
+            )
+
+        orig_win_sigs = [s for s in raw_sigs if s in windows]
+
+        # 1) Filter signals blocked by an earlier in-flight / uncertain / closed-attempted wake covering the same window.
+        kept_signals = []
+        for sig in raw_sigs:
+            win_obj = windows.get(sig)
+            if isinstance(win_obj, dict):
+                if self._window_blocked_by_uncertain(
+                    sig, win_obj, sample_at, pool_actions, ep_map.get(sig),
+                    is_floating=(sig in flt_map), anchor_info=anchored.get(sig),
+                ):
+                    continue
+            kept_signals.append(sig)
+        if not kept_signals:
+            return {
+                "signals": [],
+                "non_flt": [],
+                "flt": [],
+                "retry_counts": {},
+                "first_retry_ts": {},
+                "budget_blocked": False,
+                "rolling_ts": [],
+            }
+
+        # 2) Evaluate per-window floating episode state using per-window settlement outcomes.
+        flt_sigs = [s for s in kept_signals if s in flt_map]
+        non_flt_sigs = [s for s in kept_signals if s not in flt_map]
+        eligible_flt = []
+        flt_retry_counts = {}
+        flt_first_retry_ts = {}
+        fallback_ep_cut = int(default_ep_cutoff) if default_ep_cutoff is not None else int(at) - ROLLING_FLOATING_WAKE_WINDOW_SECONDS
+        for k in flt_sigs:
+            ep = ep_map.get(k) or (ep_map.get("_legacy") if "_legacy" in ep_map else None)
+            ep_cutoff = int(ep["start"]) if ep else fallback_ep_cut
+            ep_acts = []
+            for act in pool_actions:
+                att = int(act.get("attempted_at") or act.get("created_at") or 0)
+                if att < ep_cutoff:
+                    continue
+                act_flt = (act.get("context") or {}).get("floating_windows") or {}
+                act_cov = _action_covered_windows(act)
+                if k in act_flt or (k in act_cov and act_cov[k].get("floating")):
+                    ep_acts.append(act)
+            blocked_done = any(
+                (a.get("state") in ("dispatching", "observe")
+                 and _window_action_outcome(a, k) not in ("failed", "invalid_model"))
+                or (a.get("state") == "done"
+                    and _window_action_outcome(a, k) in ("settled", "sent", "limit"))
+                or (
+                    ((a.get("state") == "done" and _window_action_outcome(a, k) == "uncertain")
+                     or _is_closed_attempted_wake(a))
+                    and action_blocked_by_uncertain(
+                        a, k, windows.get(k), sample_at, ep,
+                        is_floating=True, anchor_info=anchored.get(k),
+                    )
+                )
+                for a in ep_acts
+            )
+            if blocked_done:
+                continue
+            retries = [a for a in ep_acts if a.get("state") == "done" and _window_action_outcome(a, k) == "retry"]
+            if len(retries) >= 3:
+                continue
+            faileds = [a for a in ep_acts if a.get("state") == "done" and _window_action_outcome(a, k) == "failed"]
+            if len(faileds) >= 3 or any(
+                int(a.get("attempted_at") or a.get("created_at") or 0) > at - cooldown for a in faileds
+            ):
+                continue
+            invalids = [a for a in ep_acts if a.get("state") == "done" and _window_action_outcome(a, k) == "invalid_model"]
+            if _model_recovery_blocked(invalids):
+                continue
+            eligible_flt.append(k)
+            flt_retry_counts[k] = len(retries)
+            if retries:
+                flt_first_retry_ts[k] = min(int(a.get("attempted_at") or a.get("created_at") or at) for a in retries)
+
+        non_flt_kept = []
+        for k in non_flt_sigs:
+            ep = ep_map.get(k)
+            if ep:
+                ep_cutoff = int(ep["start"])
+                had_ep_send = any(
+                    int(a.get("attempted_at") or a.get("created_at") or 0) >= ep_cutoff
+                    and (_window_action_outcome(a, k) in ("settled", "sent", "uncertain", "retry", "limit")
+                         or _is_closed_attempted_wake(a))
+                    and k in ((a.get("context") or {}).get("floating_windows") or {})
+                    for a in pool_actions
+                )
+                if had_ep_send:
+                    continue
+            non_flt_kept.append(k)
+
+        # 3) Enforce unified rolling 30-minute (1800s) automatic floating wake cap across ALL episodes.
+        rolling_ts = []
+        budget_blocked = False
+        if eligible_flt or ((flt_map or phys_flt_map) and "permission" in non_flt_kept):
+            rolling_ts = self._rolling_floating_wakes(group, at, pool_actions=pool_actions)
+            if check_rolling_budget and len(rolling_ts) >= ROLLING_FLOATING_WAKE_LIMIT:
+                eligible_flt = []
+                budget_blocked = True
+
+        # 4) Never allow residual `permission` to bypass window_modes or per-window
+        # uncertain/limit/budget guards when associated window signals, blocked windows, or pre-mode
+        # physically floating windows on this pool have no surviving authorized window signal.
+        if "permission" in non_flt_kept and not spend_cleared:
+            associated_wins = set(orig_win_sigs) | set(flt_map) | set(phys_flt_map) | blk_win_set
+            non_perm_surviving = [s for s in non_flt_kept if s != "permission"] + eligible_flt
+            if associated_wins and not non_perm_surviving:
+                non_flt_kept = [s for s in non_flt_kept if s != "permission"]
+            elif not associated_wins and not non_perm_surviving:
+                # Even without explicit floating/window signals, reject bare permission if all expired/null
+                # windows on this pool are actively blocked by an ambiguous/uncertain wake.
+                exp_or_null = [
+                    wk for wk, wobj in windows.items()
+                    if isinstance(wobj, dict) and not wobj.get("disabled")
+                    and (not (wobj.get("reset") or None) or int(wobj["reset"]) <= sample_at + RESET_JITTER_SECONDS)
+                ]
+                if exp_or_null and all(
+                    self._window_blocked_by_uncertain(
+                        wk, windows[wk], sample_at, pool_actions, ep_map.get(wk),
+                        is_floating=False, anchor_info=anchored.get(wk),
+                    )
+                    for wk in exp_or_null
+                ):
+                    non_flt_kept = [s for s in non_flt_kept if s != "permission"]
+        elif "permission" in non_flt_kept and spend_cleared and budget_blocked and (flt_map or phys_flt_map) and not eligible_flt:
+            non_flt_kept = [s for s in non_flt_kept if s != "permission"]
+
+        return {
+            "signals": non_flt_kept + eligible_flt,
+            "non_flt": non_flt_kept,
+            "flt": eligible_flt,
+            "retry_counts": flt_retry_counts,
+            "first_retry_ts": flt_first_retry_ts,
+            "budget_blocked": budget_blocked,
+            "rolling_ts": rolling_ts,
+        }
+
+    def queue_unstarted_windows(
+        self, snap, sid, at, *, is_initial=False, already_queued=None, prev_snap=None, prev_at=None, obs_at=None,
+    ):
         """Automatically kick off unstarted full quota windows on newly onboarded, idle, or floating-reset accounts."""
         cooldown_cutoff = at - max(300, int(self.a["poll_seconds"]))
+        sample_at = obs_at if obs_at is not None else snapshot_observed_at(snap, at)
         provider = self.a["provider"]
         unmasked_map = getattr(self, "_unmasked_suppressed", None) or {}
+        queued_map = already_queued or {}
+        prev_groups = (prev_snap.get("groups") if isinstance(prev_snap, dict) else None) or {}
         for group in self.targets:
             cur_windows = (snap["groups"].get(group) or {}).get("windows") or {}
+            prev_windows = (prev_groups.get(group) or {}).get("windows") or {}
             g_obs = (snap.get("window_obs") or {}).get(group) or {}
             known_wins = g_obs.get("known_windows") if isinstance(g_obs.get("known_windows"), dict) else {}
+            anchored = g_obs.get("anchored") if isinstance(g_obs.get("anchored"), dict) else {}
             suppressed_siblings = set(g_obs.get("suppressed_empty") or ())
+            pending_adv = set(g_obs.get("pending_advance") or ())
             unmasked_suppressed = set(unmasked_map.get(group) or ())
+
+            def _is_wake_anchored(wk, win_obj):
+                anc = anchored.get(wk)
+                rst = win_obj.get("reset")
+                return bool(
+                    isinstance(anc, dict) and anc.get("source") == "wake"
+                    and sample_at < int(anc.get("reset") or 0)
+                    and type(rst) is int
+                    and abs(rst - int(anc["reset"])) <= ANCHOR_JITTER_SECONDS
+                )
+
             idle_keys = sorted(
                 k for k, w in cur_windows.items()
                 if not w["disabled"]
                 and w.get("unit") == "fraction"
                 and w.get("remaining") == 1
                 and k not in unmasked_suppressed
+                and k not in pending_adv
                 and not (suppressed_siblings - {k})
+                and not _is_wake_anchored(k, w)
                 and (
                     not w.get("reset")
-                    or is_floating_unstarted(provider, w, at)
-                    or (is_initial and w.get("minutes") and abs((w["reset"] - at) - int(w["minutes"]) * 60) <= 10)
+                    or (is_floating_unstarted(provider, w, sample_at)
+                        and not self._is_stationary_locked(prev_windows.get(k), w, prev_at, sample_at))
+                    or (is_initial and w.get("minutes") and abs((w["reset"] - sample_at) - int(w["minutes"]) * 60) <= 10)
                 )
             )
             idle_keys = wake_signals(
                 self.a.get("window_modes"), group, cur_windows, idle_keys, fallback_windows=known_wins,
             )
-            if not idle_keys:
+            if not idle_keys or set(idle_keys) <= set(queued_map.get(group) or ()):
                 continue
             required = sorted(k for k, w in cur_windows.items() if not w["disabled"])
             if not usable(snap, group, required):
                 continue
-            if unstarted_deadlines(provider, cur_windows, at):
-                self.queue_wake(group, idle_keys, required, sid, at, windows=cur_windows, known_windows=known_wins)
+            if self._floating_deadlines(
+                group, cur_windows, sample_at,
+                fallback_windows=known_wins, prev_windows=prev_windows, prev_at=prev_at, anchored=anchored,
+            ):
+                self.queue_wake(
+                    group, idle_keys, required, sid, at,
+                    windows=cur_windows, known_windows=known_wins,
+                    obs_at=sample_at, prev_windows=prev_windows, prev_at=prev_at, anchored=anchored,
+                )
                 continue
             unstarted_null = g_obs.get("unstarted_null") if isinstance(g_obs.get("unstarted_null"), dict) else {}
             ep_starts = [
@@ -818,7 +1965,11 @@ class Cycle:
                 continue
             if (not stat["done_n"] and stat["retry_n"] < 3 and same_inv < 3
                     and total_inv < 8 and not stat.get("recent_fail_n")):
-                self.queue_wake(group, idle_keys, required, sid, at, windows=cur_windows, known_windows=known_wins)
+                self.queue_wake(
+                    group, idle_keys, required, sid, at,
+                    windows=cur_windows, known_windows=known_wins,
+                    obs_at=sample_at, prev_windows=prev_windows, prev_at=prev_at, anchored=anchored,
+                )
 
     def verify_redemptions(self, snap, sid, at):
         rows = self.db.execute("""SELECT * FROM actions WHERE account=%s AND generation=%s AND kind='redeem'
@@ -850,51 +2001,258 @@ class Cycle:
             self.db.execute("UPDATE actions SET state='done',evidence=%s WHERE id=%s",
                             (Jsonb(redact_obj(window_evidence(before, windows, at))), row["id"]))
 
-    def queue_wake(self, group, signals, required, sid, at, *, windows=None, known_windows=None):
+    def queue_wake(
+        self, group, signals, required, sid, at, *,
+        windows=None, known_windows=None, obs_at=None, prev_windows=None, prev_at=None, anchored=None,
+        claim_resets=None, spend_cleared=False, logical_resets=None, blocked_windows=None,
+    ):
         recent = one(self.db, """SELECT * FROM actions WHERE account=%s AND generation=%s AND kind='wake'
                      AND target=%s AND state IN ('pending','dispatching','observe') ORDER BY id DESC LIMIT 1""",
                      (self.name, self.gen, group))
         if recent and recent["state"] != "pending":
             before = recent["context"].get("before", {})
-            deadlines = [before.get(key, {}).get("reset") for key in signals]
-            next_window = any(t and recent["attempted_at"] < t <= at for t in deadlines)
+            recent_cov = _action_covered_windows(recent)
+            recent_att = int(recent.get("attempted_at") or recent.get("created_at") or 0)
+            next_window = False
+            for key in signals:
+                t = (before.get(key) or {}).get("reset") or None
+                if not t or not (recent_att < t <= at):
+                    continue
+                # A +1..120s provider jitter on the same already-covered boundary is NOT a new window.
+                if key in recent_cov and t <= recent_att + RESET_JITTER_SECONDS:
+                    continue
+                next_window = True
+                break
             if "redeemed" not in signals and not next_window:
-                return
+                return False
             recent = None
+        sample_at = obs_at if obs_at is not None else at
+        raw_signals = list(dict.fromkeys(signals))
+        is_bypass = bool(set(raw_signals) & {"manual", "redeemed"})
         context = dict(recent["context"]) if recent else {}
-        context["signals"] = sorted(set(signals) | set(context.get("signals", ())))
-        context["required"] = sorted(set(required) | set(context.get("required", ())))
         if known_windows:
             merged_kw = {**(context.get("known_windows") or {}), **known_windows}
             if merged_kw:
                 context["known_windows"] = merged_kw
-        floating = unstarted_deadlines(self.a["provider"], windows or {}, at)
-        due = at
-        episode = self.floating_episodes.get(group)
-        if not recent and windows is not None and (floating or episode):
-            # Both recovery and idle-window discovery share one budget. Re-reading old/new
-            # replicas must not bypass it. Spread later attempts over the rollout interval.
-            history = self.db.execute("""SELECT outcome,attempted_at FROM actions
-                     WHERE account=%s AND generation=%s AND kind='wake' AND target=%s
-                       AND context ? 'floating_windows' AND attempted_at >= %s
-                     ORDER BY attempted_at DESC,id DESC LIMIT 3""", (self.name, self.gen, group, episode["start"] if episode else at - 1800)).fetchall()
-            if (history and not floating) or len(history) == 3 or any(r["outcome"] != "unstarted_retry" for r in history):
-                return
-            if history:
-                if len(history) == 2:
-                    due = max(at, history[-1]["attempted_at"] + REPLICA_SYNC_WINDOW_SECONDS)
-                context["retry_after"] = due
-            if floating:
-                context["floating_windows"] = floating
-                context["floating_attempt"] = len(history) + 1
+        physical_flt = self._floating_deadlines(
+            group, windows or {}, sample_at,
+            fallback_windows=context.get("known_windows"),
+            prev_windows=prev_windows, prev_at=prev_at, anchored=anchored,
+            apply_mode=False,
+        )
+        mode_kept_flt = set(wake_signals(
+            self.a.get("window_modes"), group, windows or {}, list(physical_flt),
+            fallback_windows=context.get("known_windows"),
+        )) if physical_flt else set()
+        floating = {k: v for k, v in physical_flt.items() if k in mode_kept_flt}
+        blk_wins_new = sorted({w for w in (blocked_windows or ()) if isinstance(w, str)})
         if recent:
+            old_signals = list(dict.fromkeys(context.get("signals") or ()))
+            old_flt = dict(context.get("floating_windows") or {})
+            old_attempts_map = dict(context.get("floating_attempts") or {})
+            old_scalar_att = int(context.get("floating_attempt") or 1)
+            for ok in old_flt:
+                old_attempts_map.setdefault(ok, old_scalar_att)
+            merged_is_bypass = is_bypass or bool(set(old_signals) & {"manual", "redeemed"})
+
+            # Re-validate BOTH existing pending signals AND incoming signals through the same per-window
+            # authorization checks so merging can never bypass uncertain/attempted-closed/limit guards.
+            old_candidates = list(old_signals)
+            if not merged_is_bypass and windows is not None:
+                if old_candidates:
+                    old_candidates = wake_signals(
+                        self.a.get("window_modes"), group, windows, old_candidates,
+                        fallback_windows=context.get("known_windows"),
+                    )
+                old_candidates = [
+                    s for s in old_candidates
+                    if s not in old_flt or s in floating or s in raw_signals
+                ]
+                auth_old = self._authorize_wake_signals(
+                    group, old_candidates, windows, sample_at, at,
+                    floating=floating, physical_floating=physical_flt,
+                    blocked_windows=context.get("blocked_windows"),
+                    is_bypass=False, check_rolling_budget=False,
+                    default_ep_cutoff=recent.get("created_at"),
+                    spend_cleared=bool(context.get("spend_cleared") or spend_cleared),
+                    anchored=anchored,
+                )
+                valid_old = list(auth_old["signals"])
+                auth_new = self._authorize_wake_signals(
+                    group, raw_signals, windows, sample_at, at,
+                    floating=floating, physical_floating=physical_flt,
+                    blocked_windows=blk_wins_new,
+                    is_bypass=False, check_rolling_budget=True,
+                    spend_cleared=bool(spend_cleared),
+                    anchored=anchored,
+                )
+                valid_new = list(auth_new["signals"])
+                new_retry_counts = auth_new["retry_counts"]
+                old_retry_counts = auth_old["retry_counts"]
+            else:
+                valid_old = list(old_candidates)
+                valid_new = list(raw_signals)
+                new_retry_counts = {}
+                old_retry_counts = {}
+
+            kept_merged = list(dict.fromkeys([*valid_old, *valid_new]))
+            if not kept_merged:
+                old_shard = bool(
+                    old_flt and windows is not None and any(
+                        abs(((windows.get(k) or {}).get("reset") or 0) - rst) > 300
+                        for k, rst in old_flt.items()
+                    )
+                )
+                if "retry_after" in context and old_shard and at < recent["created_at"] + 1800:
+                    return False
+                _close_unattempted_wake(self.db, recent, "retry_closed", due_at=at)
+                return False
+
+            dropped_old = set(old_signals) - set(kept_merged)
+            if dropped_old and isinstance(context.get("logical_resets"), dict):
+                rem_lr = {
+                    k: v for k, v in context["logical_resets"].items()
+                    if k not in dropped_old and isinstance(v, int) and not isinstance(v, bool) and v > 0
+                }
+                if rem_lr:
+                    context["logical_resets"] = rem_lr
+                else:
+                    context.pop("logical_resets", None)
+            if dropped_old and (recent.get("attempts") or 0) == 0 and isinstance(context.get("claimed_resets"), dict):
+                with _tx(self.db):
+                    release_unattempted_window_resets(self.db, [recent], only_signals=dropped_old)
+                    rem_claims = {
+                        k: v for k, v in normalize_claimed_resets(context.get("claimed_resets")).items()
+                        if k not in dropped_old
+                    }
+                    if rem_claims:
+                        context["claimed_resets"] = rem_claims
+                    else:
+                        context.pop("claimed_resets", None)
+
+            extra_sigs = [s for s in valid_new if s not in old_flt]
+            new_flt_keys = [s for s in kept_merged if s in floating and s not in old_flt]
+            fresh_flt_extra = False
+            for fk in new_flt_keys:
+                prior_retries = new_retry_counts.get(fk, old_retry_counts.get(fk, 0))
+                old_attempts_map[fk] = prior_retries + 1
+                if fk in extra_sigs and prior_retries == 0:
+                    fresh_flt_extra = True
+            if extra_sigs and "retry_after" in context:
+                # Only clear retry_after when a merged signal is genuinely fresh (non-floating or a
+                # newly floating window with 0 prior retries), not a sibling window from the same retry round.
+                non_flt_extra = [s for s in extra_sigs if s not in floating]
+                if non_flt_extra or fresh_flt_extra:
+                    context.pop("retry_after", None)
+                    if context.get("wait_reason") == "split_brain_retry":
+                        context.pop("wait_reason", None)
+            live_merged_flt = {k: floating[k] for k in kept_merged if k in floating}
+            if live_merged_flt:
+                context["floating_windows"] = live_merged_flt
+                merged_att = {}
+                for k in live_merged_flt:
+                    if k in new_retry_counts:
+                        merged_att[k] = new_retry_counts[k] + 1
+                    elif k in old_retry_counts:
+                        merged_att[k] = old_retry_counts[k] + 1
+                    else:
+                        merged_att[k] = old_attempts_map.get(k, 1)
+                context["floating_attempts"] = merged_att
+                context["floating_attempt"] = max(merged_att.values())
+            elif "retry_after" not in context:
+                context.pop("floating_windows", None)
+                context.pop("floating_attempts", None)
+                context.pop("floating_attempt", None)
+            if isinstance(claim_resets, dict) and claim_resets and valid_new:
+                merged_claims = merge_claimed_resets(
+                    context.get("claimed_resets"), claim_resets, allowed_keys=set(valid_new),
+                )
+                if merged_claims:
+                    context["claimed_resets"] = merged_claims
+            if isinstance(logical_resets, dict) and logical_resets and valid_new:
+                merged_lr = dict(context.get("logical_resets") or {})
+                for k, v in logical_resets.items():
+                    if k in valid_new and isinstance(v, int) and not isinstance(v, bool) and v > 0:
+                        merged_lr[k] = int(v)
+                if merged_lr:
+                    context["logical_resets"] = merged_lr
+            context["signals"] = sorted(kept_merged)
+            if "permission" in kept_merged:
+                if spend_cleared or context.get("spend_cleared"):
+                    context["spend_cleared"] = True
+                merged_bw = sorted({*(context.get("blocked_windows") or ()), *blk_wins_new})
+                if merged_bw:
+                    context["blocked_windows"] = merged_bw
+            else:
+                context.pop("spend_cleared", None)
+                context.pop("blocked_windows", None)
+            if valid_new:
+                context["required"] = sorted(set(required) | set(context.get("required", ())))
             due = max(at, context.get("retry_after", 0))
             self.db.execute("UPDATE actions SET context=%s,due_at=%s WHERE id=%s", (Jsonb(context), due, recent["id"]))
-            return
-        self.db.execute("""INSERT INTO actions(account,generation,kind,target,event_key,request_id,state,
-                        due_at,created_at,context) VALUES(%s,%s,'wake',%s,%s,%s,'pending',%s,%s,%s)
-                        ON CONFLICT DO NOTHING""",
-                        (self.name, self.gen, group, f"{sid}:{group}", uuid.uuid4(), due, at, Jsonb(context)))
+            return valid_new if valid_new else False
+
+        due = at
+        final_signals = list(raw_signals)
+        if not is_bypass and windows is not None:
+            auth = self._authorize_wake_signals(
+                group, raw_signals, windows, sample_at, at,
+                floating=floating, physical_floating=physical_flt,
+                blocked_windows=blk_wins_new,
+                is_bypass=False, check_rolling_budget=True,
+                spend_cleared=bool(spend_cleared), anchored=anchored,
+            )
+            final_signals = list(auth["signals"])
+            if not final_signals:
+                return False
+            eligible_flt = list(auth["flt"])
+            non_flt_kept = list(auth["non_flt"])
+            flt_retry_counts = auth["retry_counts"]
+            flt_first_retry_ts = auth["first_retry_ts"]
+            if eligible_flt:
+                flt_attempts = {k: flt_retry_counts[k] + 1 for k in eligible_flt}
+                min_retry_n = min(flt_retry_counts[k] for k in eligible_flt)
+                if min_retry_n > 0 and not non_flt_kept:
+                    if min_retry_n == 2:
+                        base_ts = min(flt_first_retry_ts[k] for k in eligible_flt if k in flt_first_retry_ts)
+                        due = max(at, base_ts + REPLICA_SYNC_WINDOW_SECONDS)
+                    context["retry_after"] = due
+                    if due > at:
+                        context["wait_reason"] = "split_brain_retry"
+                context["floating_windows"] = {k: floating[k] for k in eligible_flt}
+                context["floating_attempts"] = flt_attempts
+                context["floating_attempt"] = max(flt_attempts.values())
+        elif floating:
+            context["floating_windows"] = floating
+            context["floating_attempts"] = {k: 1 for k in floating}
+            context["floating_attempt"] = 1
+
+        if isinstance(claim_resets, dict) and claim_resets:
+            kept_claims = merge_claimed_resets({}, claim_resets, allowed_keys=set(final_signals))
+            if kept_claims:
+                context["claimed_resets"] = kept_claims
+        if isinstance(logical_resets, dict) and logical_resets:
+            kept_lr = {
+                k: int(v) for k, v in logical_resets.items()
+                if k in final_signals and isinstance(v, int) and not isinstance(v, bool) and v > 0
+            }
+            if kept_lr:
+                context["logical_resets"] = kept_lr
+        if "permission" in final_signals:
+            if spend_cleared:
+                context["spend_cleared"] = True
+            if blk_wins_new:
+                context["blocked_windows"] = blk_wins_new
+        context["signals"] = sorted(set(final_signals))
+        context["required"] = sorted(set(required))
+        inserted = one(
+            self.db,
+            """INSERT INTO actions(account,generation,kind,target,event_key,request_id,state,
+               due_at,created_at,context) VALUES(%s,%s,'wake',%s,%s,%s,'pending',%s,%s,%s)
+               ON CONFLICT DO NOTHING RETURNING id""",
+            (self.name, self.gen, group, f"{sid}:{group}", uuid.uuid4(), due, at, Jsonb(context)),
+        )
+        return final_signals if inserted is not None else False
 
     def queue_cards(self, snap, at, *, sid=None):
         # A late positive receipt is stronger than the card's deadline or an
@@ -955,18 +2313,29 @@ class Cycle:
 
     def observe(self, snap, at):
         settled = {}
+        snap_mutated = False
         provider = self.a["provider"]
+        obs_at = snapshot_observed_at(snap, at)
         rows = self.db.execute("""SELECT * FROM actions WHERE account=%s AND generation=%s AND kind='wake'
                                AND state IN ('dispatching','observe')""", (self.name, self.gen)).fetchall()
         for row in rows:
-            before = row["context"].get("before", {})
+            ctx = dict(row.get("context") or {})
+            ctx_mutated = False
+            before = ctx.get("before", {})
             after = snap["groups"].get(row["target"], {}).get("windows", {})
-            evidence = window_evidence(before, after, at, provider=provider)
-            outcome = row["outcome"] or "uncertain"
+            evidence = window_evidence(before, after, obs_at, provider=provider)
+            dispatch_outcome = row["outcome"] or "uncertain"
+            outcome = dispatch_outcome
             attempted = row["attempted_at"] or row["created_at"]
-            before_at = row["context"].get("before_at", attempted)
-            idle_before = unstarted_deadlines(provider, before, before_at)
-            signals = set(row["context"].get("signals") or ())
+            before_at = ctx.get("before_at", attempted)
+            signals = set(ctx.get("signals") or ())
+            flt_ctx = ctx.get("floating_windows") if isinstance(ctx.get("floating_windows"), dict) else {}
+            if "manual" in signals:
+                idle_before = unstarted_deadlines(provider, before, before_at)
+            else:
+                idle_before = self._floating_deadlines(
+                    row["target"], before, before_at, fallback_windows=ctx.get("known_windows"),
+                )
             active_before = {k: w for k, w in before.items() if not w.get("disabled")}
             active_after = {k: w for k, w in after.items() if not w.get("disabled")}
             expected_present = all(k in after for k in active_before)
@@ -977,67 +2346,356 @@ class Cycle:
                 k for k in dict.fromkeys([*real_signals, *active_before, *active_after])
                 if not after.get(k, {}).get("disabled")
                 and (k in real_signals or k in idle_before
-                     or (before.get(k, {}).get("reset") or 0) <= attempted)
+                     or (before.get(k, {}).get("reset") or 0) <= attempted + RESET_JITTER_SECONDS)
             ]
             floating_pairs = [
                 k for k in needs_advance
-                if k in idle_before and is_floating_unstarted(provider, after.get(k), at)
+                if k in idle_before and is_floating_unstarted(provider, after.get(k), obs_at)
             ]
+            prev_ev = row.get("evidence") if isinstance(row.get("evidence"), dict) else {}
+            obs_windows = {
+                k: dict(v) for k, v in (ctx.get("observe_windows") or {}).items()
+                if isinstance(k, str) and isinstance(v, dict)
+            }
+            window_outcomes = {
+                k: v for k, v in (ctx.get("window_outcomes") or {}).items()
+                if isinstance(k, str) and isinstance(v, str)
+            }
+
+            prior_obs_exists = {}
+            for fk in floating_pairs:
+                ow = obs_windows.get(fk)
+                prev_k = prev_ev.get(fk) if isinstance(prev_ev.get(fk), dict) else None
+                had_prior = bool(ow or prev_k)
+                prior_obs_exists[fk] = had_prior
+                cur_r = after[fk].get("reset")
+                if ow and ow.get("first_after") is not None:
+                    first_after = int(ow["first_after"])
+                    first_at = int(ow.get("first_at") or obs_at)
+                    min_after = int(ow.get("min_after") if ow.get("min_after") is not None else first_after)
+                    max_after = int(ow.get("max_after") if ow.get("max_after") is not None else first_after)
+                    samples = int(ow.get("samples") or 1)
+                    last_at = int(ow.get("last_at") if ow.get("last_at") is not None else first_at)
+                    last_wall = int(ow.get("last_wall_at") if ow.get("last_wall_at") is not None else (ow.get("first_wall_at") or at))
+                    if cur_r is not None:
+                        ci = int(cur_r)
+                        new_min = min(min_after, ci)
+                        new_max = max(max_after, ci)
+                        new_samples = samples + 1 if (int(obs_at) > last_at or int(at) > last_wall or samples < 2) else samples
+                        if (new_min != min_after or new_max != max_after or new_samples != samples
+                                or ow.get("min_after") is None or ow.get("max_after") is None
+                                or int(obs_at) != last_at or int(at) != last_wall):
+                            ow["min_after"] = new_min
+                            ow["max_after"] = new_max
+                            ow["samples"] = new_samples
+                            ow["last_at"] = int(obs_at)
+                            ow["last_wall_at"] = int(at)
+                            obs_windows[fk] = ow
+                            ctx_mutated = True
+                elif prev_k and prev_k.get("observation") == "floating":
+                    raw_fa = prev_k.get("first_after") if prev_k.get("first_after") is not None else prev_k.get("after")
+                    first_after = int(raw_fa) if raw_fa is not None else cur_r
+                    first_at = int(prev_k.get("first_at") or obs_at)
+                    if first_after is not None:
+                        ci = int(cur_r) if cur_r is not None else int(first_after)
+                        obs_windows[fk] = {
+                            "first_after": int(first_after),
+                            "min_after": min(int(first_after), ci),
+                            "max_after": max(int(first_after), ci),
+                            "first_at": int(first_at),
+                            "first_wall_at": int(prev_k.get("first_wall_at") or at),
+                            "last_at": int(obs_at),
+                            "last_wall_at": int(at),
+                            "samples": 2 if cur_r is not None else 1,
+                        }
+                        ctx_mutated = True
+                else:
+                    first_after = cur_r
+                    first_at = int(obs_at)
+                    if first_after is not None and not (prev_k and prev_k.get("observation") == "other_replica"):
+                        obs_windows[fk] = {
+                            "first_after": int(first_after),
+                            "min_after": int(first_after),
+                            "max_after": int(first_after),
+                            "first_at": int(first_at),
+                            "first_wall_at": int(at),
+                            "last_at": int(obs_at),
+                            "last_wall_at": int(at),
+                            "samples": 1,
+                        }
+                        ctx_mutated = True
+                if first_after is not None and isinstance(evidence.get(fk), dict):
+                    evidence[fk]["first_after"] = int(first_after)
+                    evidence[fk]["first_at"] = int(first_at)
+
+            double_jitter = 2 * FLOATING_LOCK_JITTER_SECONDS
+
+            def _floating_stationary_locked(key):
+                """True when multi-sample bounds prove a floating-range timestamp is stationary under +-6s jitter."""
+                if not prior_obs_exists.get(key):
+                    return False
+                ow = obs_windows.get(key)
+                cur_r = after.get(key, {}).get("reset")
+                if not isinstance(ow, dict) or cur_r is None or ow.get("first_after") is None:
+                    return False
+                samples = int(ow.get("samples") or 1)
+                if samples < 2:
+                    return False
+                first_after = int(ow["first_after"])
+                min_after = int(ow.get("min_after") if ow.get("min_after") is not None else first_after)
+                max_after = int(ow.get("max_after") if ow.get("max_after") is not None else first_after)
+                span = max_after - min_after
+                dt_obs = int(obs_at) - int(ow.get("first_at") or obs_at)
+                delta = int(cur_r) - first_after
+                start = int(cur_r) - inferred_window_seconds(before.get(key))
+                if not (int(cur_r) > obs_at and attempted - 30 <= start <= obs_at + 15):
+                    return False
+                if span <= FLOATING_LOCK_JITTER_SECONDS and dt_obs > 15:
+                    return True
+                if span <= double_jitter and dt_obs >= 25 and delta <= double_jitter:
+                    return True
+                return False
 
             def _window_settled(key):
                 if key in floating_pairs:
-                    return False
+                    return _floating_stationary_locked(key)
                 if key in idle_before:
                     reset = after.get(key, {}).get("reset") or 0
                     start = reset - inferred_window_seconds(before[key])
-                    if reset > at and attempted - 30 <= start <= at + 15:
+                    if reset > obs_at and attempted - 30 <= start <= obs_at + 15:
                         return True
                     evidence[key]["observation"] = "other_replica" if reset else "unknown"
                     return False
                 obs = evidence.get(key, {}).get("observation")
-                if obs in ("advanced", "started"):
+                if obs == "started":
+                    return True
+                if obs == "advanced":
+                    old_r = before.get(key, {}).get("reset") or 0
+                    new_r = after.get(key, {}).get("reset") or 0
+                    if old_r and old_r <= attempted + RESET_JITTER_SECONDS:
+                        return new_r > old_r + RESET_JITTER_SECONDS
                     return True
                 # Sub-second wakes after a reset or card redemption can lock the new
                 # deadline within the same Unix second captured in `before`.
                 return (
                     obs == "unchanged"
-                    and outcome == "sent"
+                    and dispatch_outcome == "sent"
                     and (before.get(key, {}).get("reset") or 0) > attempted + 60
-                    and (after.get(key, {}).get("reset") or 0) > at
+                    and (after.get(key, {}).get("reset") or 0) > obs_at
                 )
 
-            # A newly locked, rounded-to-full timer and a placeholder coincide in the
-            # first seconds. Require an actual moving deadline before permitting a resend.
-            floating_missed = outcome == "sent" and at > attempted + 30 and any(
-                after[k]["reset"] > idle_before[k] + 3 for k in floating_pairs
+            def _floating_drifted(key):
+                prev_k = prev_ev.get(key) if isinstance(prev_ev.get(key), dict) else None
+                if not prior_obs_exists.get(key) or _floating_stationary_locked(key):
+                    # First post-wake read (even if >30s slow) or confirmed stationary lock: never trigger drift.
+                    return False
+                ow = obs_windows.get(key)
+                if isinstance(ow, dict) and ow.get("first_after") is not None:
+                    base_min = int(ow.get("min_after") if ow.get("min_after") is not None else ow["first_after"])
+                    return after[key]["reset"] > base_min + double_jitter
+                if prev_k and prev_k.get("observation") == "other_replica":
+                    return after[key]["reset"] > idle_before[key] + double_jitter
+                base_after = None
+                if prev_k:
+                    base_after = prev_k.get("first_after") if prev_k.get("first_after") is not None else prev_k.get("after")
+                if base_after is None:
+                    base_after = idle_before[key]
+                return after[key]["reset"] > int(base_after) + double_jitter
+
+            # Per-window settlement: strictly distinguish newly settled windows
+            # from already-settled windows so an old replica hit on an already-locked window during sibling
+            # observation can never overwrite its first trustworthy source="wake" anchor.
+            target = row["target"]
+            already_settled = {
+                k for k in needs_advance
+                if dispatch_outcome == "sent" and window_outcomes.get(k) == "settled"
+            }
+            newly_settled = {
+                k for k in needs_advance
+                if k not in already_settled and _window_settled(k)
+            }
+            settled_all = already_settled | newly_settled
+            if dispatch_outcome == "sent" and settled_all:
+                settled.setdefault(target, set()).update(settled_all)
+            if dispatch_outcome == "sent" and newly_settled:
+                w_obs = snap.setdefault("window_obs", {})
+                g_obs = w_obs.setdefault(target, {})
+                anc_map = g_obs.setdefault("anchored", {})
+                ep_map = _normalize_floating_group_episodes(
+                    self.floating_episodes.get(target), set(flt_ctx) | set(after),
+                ) if flt_ctx else {}
+                ep_changed = False
+                for k in newly_settled:
+                    if window_outcomes.get(k) != "settled":
+                        window_outcomes[k] = "settled"
+                        ctx_mutated = True
+                    aw = after.get(k) or {}
+                    a_rst = aw.get("reset") or 0
+                    if not aw.get("disabled") and a_rst > obs_at:
+                        existing_anc = anc_map.get(k) if isinstance(anc_map.get(k), dict) else None
+                        if (existing_anc is None or existing_anc.get("source") != "wake"
+                                or int(a_rst) >= int(existing_anc.get("reset") or 0) - RESET_JITTER_SECONDS):
+                            anc_ent = {
+                                "reset": int(a_rst),
+                                "locked_at": int(obs_at),
+                                "dur": inferred_window_seconds(aw) or inferred_window_seconds(before.get(k)),
+                                "source": "wake",
+                            }
+                            aw_rem = aw.get("remaining")
+                            if aw.get("unit") == "fraction" and aw_rem is not None and aw_rem < 1.0 - FULL_REMAINING_EPS:
+                                same_prev_anc = (
+                                    isinstance(existing_anc, dict)
+                                    and abs(int(a_rst) - int(existing_anc.get("reset") or 0)) <= RESET_JITTER_SECONDS
+                                )
+                                prev_cat = int(existing_anc.get("consumed_at") or 0) if same_prev_anc else 0
+                                prev_cnt = (
+                                    int(existing_anc["consumed_samples"])
+                                    if same_prev_anc and isinstance(existing_anc.get("consumed_samples"), int)
+                                    and not isinstance(existing_anc.get("consumed_samples"), bool)
+                                    else (1 if (same_prev_anc and existing_anc.get("consumed")) else 0)
+                                )
+                                anc_ent["consumed"] = True
+                                anc_ent["consumed_at"] = max(prev_cat, int(obs_at))
+                                anc_ent["consumed_samples"] = (prev_cnt + 1) if int(obs_at) > prev_cat else max(1, prev_cnt)
+                                prev_min = existing_anc.get("min_remaining") if same_prev_anc else None
+                                anc_ent["min_remaining"] = (
+                                    min(float(prev_min), float(aw_rem))
+                                    if isinstance(prev_min, (int, float)) and not isinstance(prev_min, bool)
+                                    else float(aw_rem)
+                                )
+                            anc_map[k] = anc_ent
+                            snap_mutated = True
+                    if k in flt_ctx and k in ep_map:
+                        attempt_n = _window_floating_attempt(row, k)
+                        if attempt_n < 3:
+                            ep_map.pop(k, None)
+                            ep_changed = True
+                        elif int(ep_map[k].get("settled_attempt") or 0) < 3:
+                            # Keep attempt-3 episode guarded during active split-brain oscillation,
+                            # unlocking cleanly after quiet convergence or sustained new floating.
+                            ep_map[k] = dict(
+                                ep_map[k],
+                                settled_at=int(obs_at),
+                                settled_attempt=attempt_n,
+                                clear_since=int(obs_at),
+                            )
+                            ep_map[k].pop("reappear_since", None)
+                            ep_map[k].pop("pending_probe", None)
+                            ep_map[k].pop("wait_reason", None)
+                            ep_map[k].pop("wait_until", None)
+                            ep_changed = True
+                if ep_changed:
+                    if ep_map:
+                        self.floating_episodes[target] = ep_map
+                    else:
+                        self.floating_episodes.pop(target, None)
+                    if self.floating_episodes:
+                        snap["floating_episodes"] = {g: dict(v) for g, v in self.floating_episodes.items()}
+                    else:
+                        snap.pop("floating_episodes", None)
+                    snap_mutated = True
+
+            # Require confirmed post-wake drift (or prior explicit old-replica hit) before permitting a resend.
+            floating_missed = dispatch_outcome == "sent" and at > attempted + 30 and any(
+                _floating_drifted(k) for k in floating_pairs if k not in settled_all
             )
             timers_settled = expected_present and bool(active_after) and all(
-                (w.get("reset") or 0) > at for w in active_after.values()
-            ) and all(_window_settled(k) for k in needs_advance)
-            timed_out = at >= attempted + 90
-            # A read from the old shard is inconclusive. A future floating sample can
-            # retry an acknowledged send within the same budget; ambiguous sends cannot.
-            if floating_missed or (timed_out and not timers_settled and outcome == "sent"
-                                   and row["context"].get("floating_windows")):
-                outcome = "unstarted_limit" if row["context"].get("floating_attempt") == 3 else "unstarted_retry"
+                (w.get("reset") or 0) > obs_at for w in active_after.values()
+            ) and all(k in settled_all for k in needs_advance)
             if timers_settled:
-                settled.setdefault(row["target"], set()).update(needs_advance, signals)
-            if outcome in ("sent", "uncertain") and isinstance(row["context"].get("covered_pending"), dict):
-                for pk, ptgt in row["context"]["covered_pending"].items():
+                settled.setdefault(target, set()).update(needs_advance, signals)
+
+            # Persist extended observation deadline for slow first floating reads & bidirectional +-6s jitter
+            # confirmation so follow-up polls reach dt>=25s without prematurely timing out.
+            prev_obs_until = int(ctx.get("observe_until") or 0)
+            timeout_cap = max(attempted + 90, prev_obs_until)
+            if dispatch_outcome == "sent" and floating_pairs:
+                for fk in floating_pairs:
+                    ow = obs_windows.get(fk)
+                    if isinstance(ow, dict) and isinstance(ow.get("first_wall_at"), int):
+                        timeout_cap = max(timeout_cap, int(ow["first_wall_at"]) + 45)
+            if timeout_cap > max(attempted + 90, prev_obs_until):
+                ctx["observe_until"] = int(timeout_cap)
+                ctx_mutated = True
+            timed_out = at >= timeout_cap
+
+            definite_failure = dispatch_outcome in ("failed", "invalid_model")
+            finished = definite_failure or floating_missed or timed_out or timers_settled
+            if finished:
+                cov_keys = list(dict.fromkeys([*needs_advance, *flt_ctx]))
+                if dispatch_outcome in ("failed", "invalid_model", "uncertain"):
+                    for k in cov_keys:
+                        window_outcomes[k] = dispatch_outcome
+                    ctx_mutated = True
+                elif dispatch_outcome == "sent":
+                    ep_map_lim = _normalize_floating_group_episodes(
+                        self.floating_episodes.get(target), set(flt_ctx) | set(after),
+                    ) if flt_ctx else {}
+                    ep_lim_changed = False
+                    for k in cov_keys:
+                        if k in settled_all or window_outcomes.get(k) == "settled":
+                            window_outcomes[k] = "settled"
+                        elif k in flt_ctx:
+                            att_k = _window_floating_attempt(row, k)
+                            if att_k >= 3:
+                                window_outcomes[k] = "limit"
+                                if k in ep_map_lim and int(ep_map_lim[k].get("settled_attempt") or 0) < 3:
+                                    ep_map_lim[k] = dict(
+                                        ep_map_lim[k],
+                                        limit_attempt=att_k,
+                                        limit_at=int(attempted),
+                                    )
+                                    ep_lim_changed = True
+                            else:
+                                window_outcomes[k] = "retry"
+                        else:
+                            window_outcomes[k] = "sent"
+                    ctx_mutated = True
+                    if ep_lim_changed:
+                        self.floating_episodes[target] = ep_map_lim
+                        snap["floating_episodes"] = {g: dict(v) for g, v in self.floating_episodes.items()}
+                        snap_mutated = True
+                    if floating_missed or (timed_out and not timers_settled and flt_ctx):
+                        unresolved_flt = [k for k in flt_ctx if window_outcomes.get(k) != "settled"]
+                        if any(window_outcomes.get(k) == "retry" for k in unresolved_flt):
+                            outcome = "unstarted_retry"
+                        elif any(window_outcomes.get(k) == "limit" for k in unresolved_flt):
+                            outcome = "unstarted_limit"
+                        else:
+                            outcome = "sent"
+
+            if dispatch_outcome in ("sent", "uncertain") and isinstance(ctx.get("covered_pending"), dict):
+                for pk, ptgt in ctx["covered_pending"].items():
                     if not isinstance(pk, str) or isinstance(ptgt, bool) or not isinstance(ptgt, (int, float)):
                         continue
                     aw = after.get(pk) or {}
                     a_rst = aw.get("reset") or 0
                     if (a_rst and abs(int(a_rst) - int(ptgt)) <= RESET_JITTER_SECONDS
-                            and not is_floating_unstarted(provider, aw, at)):
-                        settled.setdefault(row["target"], set()).add(pk)
-            definite_failure = outcome in ("failed", "invalid_model")
-            finished = definite_failure or floating_missed or timed_out or timers_settled
+                            and not is_floating_unstarted(provider, aw, obs_at)):
+                        settled.setdefault(target, set()).add(pk)
+            if obs_windows:
+                ctx["observe_windows"] = obs_windows
+            if window_outcomes:
+                ctx["window_outcomes"] = window_outcomes
             state = "done" if finished else "observe"
-            next_obs = at + 15 if floating_pairs and not finished else min(at + 20, attempted + 90)
-            self.db.execute("""UPDATE actions SET state=%s,outcome=%s,evidence=%s,due_at=%s WHERE id=%s""",
-                            (state, outcome, Jsonb(redact_obj(evidence)), min(next_obs, attempted + 90), row["id"]))
+            next_obs = at + 15 if floating_pairs and not finished else min(at + 20, timeout_cap)
+            if ctx_mutated:
+                self.db.execute(
+                    """UPDATE actions SET state=%s,outcome=%s,evidence=%s,context=%s,due_at=%s WHERE id=%s""",
+                    (state, outcome, Jsonb(redact_obj(evidence)), Jsonb(redact_obj(ctx)), min(next_obs, timeout_cap), row["id"]),
+                )
+            else:
+                self.db.execute(
+                    """UPDATE actions SET state=%s,outcome=%s,evidence=%s,due_at=%s WHERE id=%s""",
+                    (state, outcome, Jsonb(redact_obj(evidence)), min(next_obs, timeout_cap), row["id"]),
+                )
 
+        if snap_mutated and self.a.get("last_snapshot"):
+            self.db.execute(
+                """UPDATE snapshots SET data=%s WHERE id=%s AND account=%s AND generation=%s
+                   AND id=(SELECT last_snapshot FROM accounts WHERE name=%s)""",
+                (Jsonb(snap), self.a["last_snapshot"], self.name, self.gen, self.name),
+            )
         return settled
 
     def _claude_plan(self, snap, at):
@@ -1339,9 +2997,9 @@ class Cycle:
         for row in rows:
             group = row["target"]
             if group not in self.targets:
-                self.db.execute("UPDATE actions SET state='closed',outcome='target_removed' WHERE id=%s", (row["id"],))
+                _close_unattempted_wake(self.db, row, "target_removed")
                 continue
-            context = row["context"]
+            context = dict(row["context"] or {})
             cur_windows = self.snap["groups"].get(group, {}).get("windows", {})
             sigs = list(context.get("signals") or ())
             if sigs and cur_windows:
@@ -1354,28 +3012,111 @@ class Cycle:
                     self.a.get("window_modes"), group, cur_windows, sigs, fallback_windows=fb_wins,
                 )
                 if not allowed_sigs:
-                    self.db.execute("UPDATE actions SET state='closed',outcome='mode_filtered' WHERE id=%s", (row["id"],))
+                    _close_unattempted_wake(self.db, row, "mode_filtered")
                     continue
                 if allowed_sigs != sigs:
-                    context = dict(context, signals=allowed_sigs)
+                    dropped = set(sigs) - set(allowed_sigs)
+                    context["signals"] = allowed_sigs
+                    _narrow_unattempted_wake(self.db, row, context, dropped)
             if context.get("retry_after", 0) > at:
                 continue
-            if "retry_after" in context:
-                windows = self.snap["groups"].get(group, {}).get("windows", {})
-                baseline = context["floating_windows"]
-                idle = unstarted_deadlines(self.a["provider"], windows, self.a["last_seen"])
-                if not baseline.keys() & idle.keys():
-                    # Wait through an old-shard read. A fixed new deadline or a timed-out
-                    # candidate needs no further dispatch.
-                    old_shard = any(abs((windows.get(k, {}).get("reset") or 0) - reset) > 300
-                                    for k, reset in baseline.items())
-                    if old_shard and at < row["created_at"] + 1800:
+            obs_before = snapshot_observed_at(self.snap, self.a["last_seen"])
+            g_obs_live = (self.snap.get("window_obs") or {}).get(group) or {}
+            anchored_live = g_obs_live.get("anchored") if isinstance(g_obs_live.get("anchored"), dict) else {}
+            prev_snap_live = getattr(self, "prev_snap", None)
+            prev_wins_live = (
+                ((prev_snap_live.get("groups") or {}).get(group) or {}).get("windows")
+                if isinstance(prev_snap_live, dict) else None
+            )
+            prev_at_live = getattr(self, "prev_obs_at", None) if prev_wins_live is not None else None
+            fb_wins_live = {
+                **(g_obs_live.get("known_windows") if isinstance(g_obs_live.get("known_windows"), dict) else {}),
+                **(context.get("known_windows") if isinstance(context.get("known_windows"), dict) else {}),
+            }
+            baseline_flt = context.get("floating_windows") if isinstance(context.get("floating_windows"), dict) else None
+            live_sigs = list(context.get("signals") or ())
+            is_bypass = bool(set(live_sigs) & {"manual", "redeemed"})
+            # Pass trusted prev_windows / prev_at so waiting_model at exact dt == 15s agrees with read().
+            # Keep physical_flt (pre-mode) distinct from policy-filtered live_idle.
+            physical_flt = self._floating_deadlines(
+                group, cur_windows, obs_before,
+                fallback_windows=fb_wins_live,
+                prev_windows=prev_wins_live,
+                prev_at=prev_at_live,
+                anchored=anchored_live,
+                apply_mode=False,
+            )
+            mode_kept_live = set(wake_signals(
+                self.a.get("window_modes"), group, cur_windows, list(physical_flt),
+                fallback_windows=fb_wins_live,
+            )) if physical_flt else set()
+            live_idle = {k: v for k, v in physical_flt.items() if k in mode_kept_live}
+            if baseline_flt and not is_bypass:
+                # Re-validate ALL floating-backed pending wakes (including initial waiting_model)
+                # so a rollback to an old shard or already-locked timer never dispatches stale evidence.
+                extra_signals = [s for s in live_sigs if s not in baseline_flt]
+                if not extra_signals and not (baseline_flt.keys() & live_idle.keys()):
+                    old_shard = any(abs((cur_windows.get(k, {}).get("reset") or 0) - reset) > 300
+                                    for k, reset in baseline_flt.items())
+                    if "retry_after" in context and old_shard and at < row["created_at"] + 1800:
                         fast = _account_fast_poll(self.a)
-                        self.db.execute("UPDATE actions SET due_at=%s WHERE id=%s", (at + fast, row["id"]))
+                        context["wait_reason"] = "split_brain_retry"
+                        context.pop("wait_until", None)
+                        self.db.execute(
+                            "UPDATE actions SET due_at=%s,outcome=%s,context=%s WHERE id=%s",
+                            (at + fast, None, Jsonb(context), row["id"]),
+                        )
                     else:
-                        self.db.execute("UPDATE actions SET state=%s,outcome=%s,due_at=%s WHERE id=%s",
-                                        ("closed", "retry_closed", at, row["id"]))
+                        _close_unattempted_wake(self.db, row, "retry_closed", due_at=at)
                     continue
+                # Prune any previously floating-only signals that are no longer floating before dispatch.
+                live_keep = [s for s in live_sigs if s not in baseline_flt or s in live_idle]
+                if live_keep and live_keep != live_sigs:
+                    dropped_flt = set(live_sigs) - set(live_keep)
+                    context["signals"] = live_keep
+                    live_sigs = live_keep
+                    _narrow_unattempted_wake(self.db, row, context, dropped_flt)
+            # Re-verify per-window send authorization immediately before dispatch.
+            auth_live_flt = dict(live_idle)
+            auth_retry_counts = {}
+            if not is_bypass and cur_windows and (live_sigs or live_idle or physical_flt):
+                auth_flt_from_sigs = set()
+                if live_sigs:
+                    auth_pre = self._authorize_wake_signals(
+                        group, live_sigs, cur_windows, obs_before, at,
+                        floating=live_idle, physical_floating=physical_flt,
+                        blocked_windows=context.get("blocked_windows"),
+                        is_bypass=False, check_rolling_budget=False,
+                        default_ep_cutoff=row.get("created_at"),
+                        spend_cleared=bool(context.get("spend_cleared")),
+                        anchored=anchored_live,
+                    )
+                    auth_sigs = list(auth_pre["signals"])
+                    if not auth_sigs:
+                        _close_unattempted_wake(self.db, row, "retry_closed", due_at=at)
+                        continue
+                    if auth_sigs != live_sigs:
+                        dropped_auth = set(live_sigs) - set(auth_sigs)
+                        context["signals"] = auth_sigs
+                        live_sigs = auth_sigs
+                        _narrow_unattempted_wake(self.db, row, context, dropped_auth)
+                    auth_flt_from_sigs = set(auth_pre["flt"])
+                    auth_retry_counts = dict(auth_pre["retry_counts"])
+                # Authorize any additional floating windows present on the pool without letting blocked windows sneak back in.
+                extra_flt_keys = [k for k in live_idle if k not in auth_flt_from_sigs]
+                if extra_flt_keys:
+                    auth_extra = self._authorize_wake_signals(
+                        group, extra_flt_keys, cur_windows, obs_before, at,
+                        floating=live_idle, physical_floating=physical_flt,
+                        is_bypass=False, check_rolling_budget=False,
+                        default_ep_cutoff=row.get("created_at"),
+                        anchored=anchored_live,
+                    )
+                    allowed_flt_keys = auth_flt_from_sigs | set(auth_extra["flt"])
+                    auth_retry_counts = {**auth_extra["retry_counts"], **auth_retry_counts}
+                else:
+                    allowed_flt_keys = auth_flt_from_sigs
+                auth_live_flt = {k: live_idle[k] for k in live_idle if k in allowed_flt_keys}
             if not usable(self.snap, group, context["required"]):
                 grp = self.snap["groups"].get(group, {})
                 hints = [at + self.a["poll_seconds"]]
@@ -1384,7 +3125,12 @@ class Cycle:
                 for w in grp.get("windows", {}).values():
                     if not w.get("disabled") and (w.get("remaining") or 0) <= 0 and w.get("reset") and w["reset"] > at:
                         hints.append(w["reset"])
-                self.db.execute("UPDATE actions SET due_at=%s WHERE id=%s", (min(hints), row["id"]))
+                context["wait_reason"] = "quota_blocked"
+                context.pop("wait_until", None)
+                self.db.execute(
+                    "UPDATE actions SET due_at=%s,outcome=%s,context=%s WHERE id=%s",
+                    (min(hints), None, Jsonb(context), row["id"]),
+                )
                 continue
             configured_model = self.targets[group]
             prior_model = (self.a.get("wake_models") or {}).get(group)
@@ -1396,8 +3142,12 @@ class Cycle:
                 now_ts=at, catalog_hash=cat_hash, plan_tag=plan_tag,
             )
             if selection is None:
-                self.db.execute("UPDATE actions SET due_at=%s,outcome='waiting_model' WHERE id=%s",
-                                (at + self.a["poll_seconds"], row["id"]))
+                context["wait_reason"] = "waiting_model"
+                context.pop("wait_until", None)
+                self.db.execute(
+                    "UPDATE actions SET due_at=%s,outcome=%s,context=%s WHERE id=%s",
+                    (at + self.a["poll_seconds"], "waiting_model", Jsonb(context), row["id"]),
+                )
                 continue
             wake_prompt = load_wake_prompt(self.db)
             pcfg = probes.pool_probe_config(self.a.get("probe_configs"), group)
@@ -1429,12 +3179,67 @@ class Cycle:
             actual_prompt = probe_rounds[0]["prompt"] if use_probe else wake_prompt
             # Avoid embedding multi-kilobyte probe prompts (e.g. 34 KB ledger) in actions.context.
             stored_prompt = f"[probe:{pcfg['template']}]" if use_probe else actual_prompt
-            context.update(selection, prompt=stored_prompt, before_at=self.a["last_seen"], before=self.snap["groups"][group]["windows"])
+            context = dict(context)
+            context.pop("wait_reason", None)
+            context.pop("wait_until", None)
+            context.update(selection, prompt=stored_prompt, before_at=obs_before, before=self.snap["groups"][group]["windows"])
             if use_probe:
                 context["probe_template"] = pcfg["template"]
-            floating = unstarted_deadlines(self.a["provider"], context["before"], context["before_at"])
+            prev_flt_ctx = dict(context.get("floating_windows") or {})
+            prev_att_ctx = dict(context.get("floating_attempts") or {})
+            prev_scalar_ctx = int(context.get("floating_attempt") or 1)
+            # Keep pre-mode physical_flt, policy-allowed live_idle, and authorized
+            # auth_live_flt distinct; automatic permission-backed wakes with any physical_flt still record
+            # floating_windows and obey the 1800s rolling budget cap.
+            floating = dict(auth_live_flt) if auth_live_flt else (
+                dict(live_idle) if (not is_bypass and live_idle) else (
+                    dict(physical_flt) if (not is_bypass and physical_flt and "permission" in (context.get("signals") or ())) else {}
+                )
+            )
             if floating:
                 context["floating_windows"] = floating
+                live_att_map = {}
+                for fk in floating:
+                    if fk in auth_retry_counts:
+                        live_att_map[fk] = auth_retry_counts[fk] + 1
+                    elif isinstance(prev_att_ctx.get(fk), int) and not isinstance(prev_att_ctx.get(fk), bool) and prev_att_ctx[fk] > 0:
+                        live_att_map[fk] = prev_att_ctx[fk]
+                    elif fk in prev_flt_ctx and not prev_att_ctx:
+                        live_att_map[fk] = prev_scalar_ctx
+                    else:
+                        live_att_map[fk] = 1
+                context["floating_attempts"] = live_att_map
+                context["floating_attempt"] = max(live_att_map.values())
+                if not is_bypass:
+                    # Re-verify rolling 30-minute automatic floating wake cap immediately before dispatch.
+                    rolling_ts = self._rolling_floating_wakes(group, at)
+                    if len(rolling_ts) >= ROLLING_FLOATING_WAKE_LIMIT:
+                        defer_due = max(
+                            at + 1,
+                            rolling_ts[ROLLING_FLOATING_WAKE_LIMIT - 1] + ROLLING_FLOATING_WAKE_WINDOW_SECONDS + 1,
+                        )
+                        context["wait_reason"] = "budget_limit"
+                        context["wait_until"] = int(defer_due)
+                        self.db.execute(
+                            "UPDATE actions SET due_at=%s,outcome=%s,context=%s WHERE id=%s",
+                            (defer_due, None, Jsonb(context), row["id"]),
+                        )
+                        continue
+            else:
+                context.pop("floating_windows", None)
+                context.pop("floating_attempts", None)
+                context.pop("floating_attempt", None)
+                context.pop("retry_after", None)
+            logical_resets_live = {
+                **_pending_advance_old_resets(self.snap, group),
+                **(context.get("logical_resets") if isinstance(context.get("logical_resets"), dict) else {}),
+            }
+            covered_wins = _build_covered_windows(
+                context["before"], context.get("signals"), {**physical_flt, **floating}, context["before_at"],
+                logical_resets=logical_resets_live or None,
+            )
+            if covered_wins:
+                context["covered_windows"] = covered_wins
             cov_map = _pending_advance_map(self.snap, group)
             if cov_map:
                 context["covered_pending"] = cov_map
@@ -1595,10 +3400,16 @@ class Cycle:
         if not check_only and "check_at" in first:
             deadlines.append(first["check_at"])
         card_group = _codex_group_key(self.snap)
+        monitored_groups = set()
         for gname, group in self.snap["groups"].items():
             track_wake = self.a["wake"] and gname in self.targets
             track_smart = (bool(plan) and self.snap.get("card_count") != 0 and gname == card_group
                            and not group.get("spend_blocked"))
+            track_redeem = (self.a["redeem"] and self.a["provider"] == "codex"
+                            and self.snap.get("card_count") != 0 and gname == card_group
+                            and not group.get("spend_blocked"))
+            if track_wake or track_smart or track_redeem:
+                monitored_groups.add(gname)
             if not (track_wake or track_smart):
                 continue
             if group.get("blocked_until") and group["blocked_until"] > at:
@@ -1612,6 +3423,36 @@ class Cycle:
                     deadlines.append(reset)
                 elif not check_only and reset and at - reset <= 180:
                     deadlines.append(at + 15)
+        # Schedule bounded pre-expiry recheck for active unexpired pending_advance entries
+        # only on actually monitored groups (wake targets or active redeem pool).
+        pending_adv_due = None
+        snap_obs = (self.snap or {}).get("window_obs")
+        snap_groups = (self.snap or {}).get("groups") or {}
+        if isinstance(snap_obs, dict):
+            for gname, g_obs in snap_obs.items():
+                if gname not in snap_groups or gname not in monitored_groups or not isinstance(g_obs, dict):
+                    continue
+                pa_map = g_obs.get("pending_advance")
+                if not isinstance(pa_map, dict):
+                    continue
+                for info in pa_map.values():
+                    if not isinstance(info, dict) or info.get("covered"):
+                        continue
+                    if info.get("origin_kind") in ("card_reset", "plan_change", "unverified_reset"):
+                        continue
+                    old_rst = info.get("old_reset")
+                    since = info.get("since")
+                    if (isinstance(old_rst, int) and not isinstance(old_rst, bool)
+                            and isinstance(since, int) and not isinstance(since, bool)
+                            and old_rst > at + 1 and since > 0
+                            and since + PENDING_ADVANCE_MIN_CONFIRM_SECONDS < old_rst):
+                        min_conf = since + PENDING_ADVANCE_MIN_CONFIRM_SECONDS
+                        target_t = min_conf + 1 if min_conf + 1 < old_rst else min_conf
+                        pref_cap = old_rst - 10 if old_rst - 10 >= min_conf else old_rst - 1
+                        recheck_at = max(at + 1, min(pref_cap, target_t))
+                        if recheck_at < old_rst:
+                            deadlines.append(recheck_at)
+                            pending_adv_due = recheck_at if pending_adv_due is None else min(pending_adv_due, recheck_at)
         pending = one(self.db, """SELECT MIN(due_at) AS due FROM actions WHERE account=%s AND generation=%s
                       AND state IN ('pending','dispatching','observe','verify')
                       AND ((kind='redeem' AND (%s OR (state='dispatching' AND outcome='uncertain') OR state='verify'))
@@ -1628,9 +3469,11 @@ class Cycle:
             return
         if check_only:
             # Avoid turning a read-only check into an immediate 1s follow-up poll, while preserving
-            # any already-scheduled (or expiring) pending redemption and concurrent due_at tightening.
+            # any already-scheduled (or expiring) pending redemption, pending_advance confirmation, and concurrent due_at tightening.
             floor_delay = min(max(1, int(self.a["poll_seconds"])), 60)
             next_due = max(at + floor_delay, min(deadlines))
+            if pending_adv_due is not None:
+                next_due = max(at + 1, min(next_due, pending_adv_due))
             if self.a["redeem"] and pending["due"] is not None and pending["due"] < at + floor_delay:
                 urgent = one(
                     self.db,
@@ -1701,52 +3544,59 @@ def failure(db, account, exc, at, *, max_failures=None):
     prev_status = account.get("status")
     prev_failures = int(account.get("failures") or 0)
     limit = DEFAULT_MAX_RETRY_FAILURES if max_failures is None else int(max_failures)
-    if isinstance(exc, AccountUnavailable):
-        status = "unavailable"
-        retry_at = STOPPED_DUE_AT
-        db.execute(
-            """UPDATE actions SET state='closed',outcome=COALESCE(outcome,'account_unavailable')
-               WHERE account=%s AND state IN ('pending','dispatching','observe','verify')""",
-            (account["name"],),
-        )
-    elif isinstance(exc, (LoginRequired, IdentityChanged)):
-        status = "needs_login" if isinstance(exc, LoginRequired) else "identity_mismatch"
-        retry_at = STOPPED_DUE_AT
-        db.execute(
-            """UPDATE actions SET state='closed',outcome=COALESCE(outcome,'auth_required')
-               WHERE account=%s AND kind='wake' AND state='pending'""",
-            (account["name"],),
-        )
-    elif limit > 0 and prev_failures + 1 >= limit:
-        status = "unavailable"
-        retry_at = STOPPED_DUE_AT
-        if "[circuit_breaker]" not in msg:
-            msg = f"{msg} [circuit_breaker]"
-        db.execute(
-            """UPDATE actions SET state='closed',outcome=COALESCE(outcome,'account_unavailable')
-               WHERE account=%s AND state IN ('pending','dispatching','observe','verify')""",
-            (account["name"],),
-        )
-    else:
-        delay = min(300, 5 * 2 ** min(prev_failures, 6))
-        delay = max(delay, int(getattr(exc, "retry_after", 0) or 0))
-        status = "retry"
-        # A transient read failure near a card deadline should still get a useful
-        # retry while the card is valid.
-        expiry = one(db, """SELECT MIN(expires) AS expiry FROM actions WHERE account=%s AND generation=%s
-                     AND kind='redeem' AND state IN ('pending','dispatching') AND expires>%s""",
-                     (account["name"], account["generation"], at))["expiry"]
-        retry_at = _before_expiry(at, expiry, delay)
-    # Final persistence boundary: scrub again so appended markers or subclass __str__ never leak secrets.
-    msg = redact_secrets(msg)
-    halted = status in ("unavailable", "needs_login", "identity_mismatch") or not account.get("enabled", True)
-    if halted:
-        db.execute("""UPDATE accounts SET status=%s,error=%s,failures=failures+1,check_only=FALSE,
-                   due_at=%s WHERE name=%s""", (status, msg, STOPPED_DUE_AT, account["name"]))
-    else:
-        db.execute("""UPDATE accounts SET status=%s,error=%s,failures=failures+1,check_only=FALSE,
-                   due_at=CASE WHEN due_at=0 THEN 0 ELSE %s END WHERE name=%s""",
-                   (status, msg, retry_at, account["name"]))
+    with _tx(db):
+        if isinstance(exc, AccountUnavailable):
+            status = "unavailable"
+            retry_at = STOPPED_DUE_AT
+            closed_f = db.execute(
+                """UPDATE actions SET state='closed',outcome=COALESCE(outcome,'account_unavailable')
+                   WHERE account=%s AND state IN ('pending','dispatching','observe','verify')
+                   RETURNING id, account, generation, kind, target, attempts, context""",
+                (account["name"],),
+            ).fetchall()
+            release_unattempted_window_resets(db, closed_f)
+        elif isinstance(exc, (LoginRequired, IdentityChanged)):
+            status = "needs_login" if isinstance(exc, LoginRequired) else "identity_mismatch"
+            retry_at = STOPPED_DUE_AT
+            closed_f = db.execute(
+                """UPDATE actions SET state='closed',outcome=COALESCE(outcome,'auth_required')
+                   WHERE account=%s AND kind='wake' AND state='pending'
+                   RETURNING id, account, generation, kind, target, attempts, context""",
+                (account["name"],),
+            ).fetchall()
+            release_unattempted_window_resets(db, closed_f)
+        elif limit > 0 and prev_failures + 1 >= limit:
+            status = "unavailable"
+            retry_at = STOPPED_DUE_AT
+            if "[circuit_breaker]" not in msg:
+                msg = f"{msg} [circuit_breaker]"
+            closed_f = db.execute(
+                """UPDATE actions SET state='closed',outcome=COALESCE(outcome,'account_unavailable')
+                   WHERE account=%s AND state IN ('pending','dispatching','observe','verify')
+                   RETURNING id, account, generation, kind, target, attempts, context""",
+                (account["name"],),
+            ).fetchall()
+            release_unattempted_window_resets(db, closed_f)
+        else:
+            delay = min(300, 5 * 2 ** min(prev_failures, 6))
+            delay = max(delay, int(getattr(exc, "retry_after", 0) or 0))
+            status = "retry"
+            # A transient read failure near a card deadline should still get a useful
+            # retry while the card is valid.
+            expiry = one(db, """SELECT MIN(expires) AS expiry FROM actions WHERE account=%s AND generation=%s
+                         AND kind='redeem' AND state IN ('pending','dispatching') AND expires>%s""",
+                         (account["name"], account["generation"], at))["expiry"]
+            retry_at = _before_expiry(at, expiry, delay)
+        # Final persistence boundary: scrub again so appended markers or subclass __str__ never leak secrets.
+        msg = redact_secrets(msg)
+        halted = status in ("unavailable", "needs_login", "identity_mismatch") or not account.get("enabled", True)
+        if halted:
+            db.execute("""UPDATE accounts SET status=%s,error=%s,failures=failures+1,check_only=FALSE,
+                       due_at=%s WHERE name=%s""", (status, msg, STOPPED_DUE_AT, account["name"]))
+        else:
+            db.execute("""UPDATE accounts SET status=%s,error=%s,failures=failures+1,check_only=FALSE,
+                       due_at=CASE WHEN due_at=0 THEN 0 ELSE %s END WHERE name=%s""",
+                       (status, msg, retry_at, account["name"]))
     if status in ("needs_login", "unavailable") and prev_status != status:
         try:
             from .alerts import notify_account_status_change
@@ -1908,6 +3758,7 @@ def wake_now(db, name, group_filter=None, *, clock=now):
                     merged_signals = sorted({"manual", *((existing_pending["context"].get("signals") or []) if existing_pending else [])})
                     merged_required = sorted(set(required) | set((existing_pending["context"].get("required") or []) if existing_pending else []))
                     wake_prompt = load_wake_prompt(db)
+                    obs_before = snapshot_observed_at(cycle.snap, cycle.a["last_seen"])
                     ctx = {
                         **(existing_pending["context"] if existing_pending else {}),
                         **selection,
@@ -1915,11 +3766,14 @@ def wake_now(db, name, group_filter=None, *, clock=now):
                         "required": merged_required,
                         "prompt": wake_prompt,
                         "before": before_win,
-                        "before_at": cycle.a["last_seen"],
+                        "before_at": obs_before,
                     }
                     floating = unstarted_deadlines(a["provider"], before_win, ctx["before_at"])
                     if floating:
                         ctx["floating_windows"] = floating
+                    covered_wins = _build_covered_windows(before_win, merged_signals, floating, ctx["before_at"])
+                    if covered_wins:
+                        ctx["covered_windows"] = covered_wins
                     cov_map = _pending_advance_map(cycle.snap, group)
                     if cov_map:
                         ctx["covered_pending"] = cov_map
@@ -2505,6 +4359,7 @@ def run_probe_now(
                     old_ctx = dict(existing_pending.get("context") or {})
                     merged_signals = sorted({"manual", *(old_ctx.get("signals") or ())})
                     merged_required = sorted(set(required) | set(old_ctx.get("required") or ()))
+                    obs_before = snapshot_observed_at(cycle.snap, cycle.a["last_seen"])
                     wake_ctx = {
                         **old_ctx,
                         **selection,
@@ -2513,11 +4368,14 @@ def run_probe_now(
                         "prompt": f"[probe:{tid}]",
                         "probe_template": tid,
                         "before": before_win,
-                        "before_at": cycle.a["last_seen"],
+                        "before_at": obs_before,
                     }
                     floating = unstarted_deadlines(a["provider"], before_win, wake_ctx["before_at"])
                     if floating:
                         wake_ctx["floating_windows"] = floating
+                    covered_wins = _build_covered_windows(before_win, merged_signals, floating, wake_ctx["before_at"])
+                    if covered_wins:
+                        wake_ctx["covered_windows"] = covered_wins
                     if cov_map:
                         wake_ctx["covered_pending"] = cov_map
                     claimed_action_id = existing_pending["id"]

@@ -108,7 +108,7 @@ SELECT LEAST(
         SELECT GREATEST(p.last_probe_at,MAX(a.last_seen))+p.probe_seconds
         FROM accounts a WHERE a.enabled AND a.runner=$1 AND a.provider=p.provider
           AND a.status IN ('ready','retry') AND a.probe_priority IS NOT NULL
-          AND a.min_reset_at>FLOOR(EXTRACT(EPOCH FROM statement_timestamp()))::bigint+60
+          AND COALESCE(a.probe_reset_at,a.min_reset_at)>FLOOR(EXTRACT(EPOCH FROM statement_timestamp()))::bigint+60
         HAVING MIN(a.due_at)>GREATEST(p.last_probe_at,MAX(a.last_seen))+p.probe_seconds
      ) END)
      FROM probe_policies p WHERE p.enabled)

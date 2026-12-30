@@ -277,6 +277,36 @@ PROBE_TEMPLATES = (
         "description": "经典组合极值论证题（参考答案 21 颗），支持与参考答案及历史/跨账号推理过程并排核对。",
     },
     {
+        "id": "dingdongji",
+        "label": "叮咚鸡（超短接梗唤醒）",
+        "short_label": "叮咚鸡",
+        "category": "scored",
+        "cost": "极低",
+        "scale_hint": "1 次，3 字超短回复",
+        "rounds": 1,
+        "open_ended": False,
+        "comparable": True,
+        "grader_version": "qr-strict-v1",
+        "prompt": "叮咚鸡",
+        "rules": (
+            {
+                "kind": "keywordGate",
+                "required": ("大狗",),
+                "bonus": ("叫",),
+                "forbidden": (
+                    "叮咚", "叮当", "鸡", "雞", "咯咯", "咕咕", "喔喔",
+                    "门铃", "門鈴", "敲门", "敲門",
+                    "🐔", "🐓", "🐤", "🐥", "🐣", "🔔", "🛎",
+                ),
+                "label": "大狗叫接梗",
+                "basic_label": "大狗接梗（基本通过）",
+                "expected": "包含「大狗」（优选「大狗」+「叫」）且不含「叮咚/鸡」及衍生内容",
+            },
+        ),
+        "reference": "回复包含「大狗」与「叫」（如「大狗大狗叫」「大狗大狗叫叫叫」）且不含「叮咚」「鸡」及其衍生回复（如「咯咯」、🐔🔔）即通过；极少数仅回复「大狗」且不含禁用内容也视为基本通过。",
+        "description": "极低消耗中文接梗唤醒预设：发送「叮咚鸡」，命中「大狗叫」元素（仅含「大狗」基本通过）且不含叮咚/鸡衍生回复即为通过。",
+    },
+    {
         "id": "ifeval1075",
         "label": "IFEval · JSON 输出",
         "short_label": "IFEval · JSON",
@@ -1011,6 +1041,44 @@ def _eval_rule(rule, reply):
             for idx, exp in enumerate(rule["answers"])
         ]
         return {"valid": valid, "checks": checks}
+
+    if kind == "keywordGate":
+        required = tuple(str(t) for t in rule.get("required") or () if str(t))
+        bonus = tuple(str(t) for t in rule.get("bonus") or () if str(t))
+        forbidden = tuple(str(t) for t in rule.get("forbidden") or () if str(t))
+        if not required:
+            return {"valid": False, "checks": []}
+        haystack = reply.casefold()
+        req_missing = [t for t in required if t.casefold() not in haystack]
+        bonus_hits = [t for t in bonus if t.casefold() in haystack]
+        forb_hits = [t for t in forbidden if t.casefold() in haystack]
+        ok = bool(reply.strip()) and not req_missing and not forb_hits
+        full = ok and (not bonus or len(bonus_hits) == len(bonus))
+        if full:
+            field_lbl = rule.get("label") or "关键字校验"
+            actual = "完整命中：" + " + ".join((*required, *bonus))
+        elif ok:
+            field_lbl = rule.get("basic_label") or f"{rule.get('label') or '关键字校验'}（基本通过）"
+            actual = "基本通过：命中「" + "」「".join(required) + "」"
+        else:
+            field_lbl = rule.get("label") or "关键字校验"
+            reasons = []
+            if forb_hits:
+                reasons.append("命中禁用回复：" + "、".join(forb_hits[:6]))
+            if req_missing:
+                reasons.append("缺少：" + "、".join(req_missing))
+            actual = "；".join(reasons) or "空回复"
+        return {
+            "valid": True,
+            "checks": [{
+                "kind": kind,
+                "dimension": dim,
+                "field": field_lbl,
+                "expected": rule.get("expected") or " + ".join(required),
+                "actual": actual,
+                "passed": ok,
+            }],
+        }
 
     return {"valid": False, "checks": []}
 

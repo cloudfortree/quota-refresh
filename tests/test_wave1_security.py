@@ -1,4 +1,4 @@
-"""Wave 1 security & authentication hardening tests (S-1 through S-5).
+"""Security and authentication hardening tests.
 
 Strictly offline: zero network traffic, zero real accounts or credentials, zero quota spent.
 """
@@ -1382,7 +1382,7 @@ class LockingAdminDB(InMemoryAdminDB):
 
 
 class Batch1SecurityHardeningTests(unittest.TestCase):
-    # ---- P1-05: table-driven redaction -------------------------------------------------------
+    # ---- table-driven redaction -------------------------------------------------------
     def test_audit_and_normal_text_redaction_boundaries(self):
         db = InMemoryAdminDB()
         payload = {"headers": {"Authorization": "Basic HIDDEN", "Proxy-Authorization": "Bearer HIDDEN"},
@@ -1458,7 +1458,7 @@ class Batch1SecurityHardeningTests(unittest.TestCase):
         self.assertNotIn("SYNdeep", deep_dump)
         self.assertIn("[REDACTED_DEPTH]", deep_dump)
 
-    # ---- P1-01: recoverable rotation -----------------------------------------------------
+    # ---- recoverable rotation -----------------------------------------------------
     def _rotation_fixture(self, tmp, **kw):
         db = InMemoryAdminDB(meta_enabled=True, **kw)
         u1 = auth.create_admin_user(db, "admin01", "StrongPass#2026", enable_totp=True)
@@ -1682,7 +1682,7 @@ class Batch1SecurityHardeningTests(unittest.TestCase):
                 # Cached signature belongs to the descriptor that produced key_a, so the new file is re-read.
                 self.assertEqual(backend.key, key_b)
 
-    # ---- P1-06: bootstrap mutual exclusion ------------------------------------------------
+    # ---- bootstrap mutual exclusion ------------------------------------------------
     def test_cli_wins_while_web_bootstrap_is_in_progress(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(profiles, "STATE", Path(tmp)):
             db = LockingAdminDB()
@@ -1830,7 +1830,7 @@ class Batch1SecurityHardeningTests(unittest.TestCase):
             with self.assertRaises(auth.BootstrapClosed):
                 auth.create_admin_user(db, "late_admin", "UltraStrongPass#2026", bootstrap_only=True)
 
-    # ---- P1-07: session listener / MFA / auth_version binding -------------------------------
+    # ---- session listener / MFA / auth_version binding -------------------------------
     def test_sessions_bind_listener_mfa_and_auth_version(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(profiles, "STATE", Path(tmp)):
             db = SessionAdminDB()
@@ -1895,7 +1895,7 @@ class Batch1SecurityHardeningTests(unittest.TestCase):
             self.assertIsNone(local.authenticate(cookie("legacy-token")))
             self.assertIsNone(pub.authenticate(cookie("legacy-token")))
 
-    # ---- P1-08: SSH cookie refresh bound to verified epoch & key ---------------------------
+    # ---- SSH cookie refresh bound to verified epoch & key ---------------------------
     def test_ssh_refresh_never_uses_epoch_or_key_newer_than_verification(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(profiles, "STATE", Path(tmp)):
             backend = auth.SshTunnelAuthBackend(8765, key="k" * 40, session_seed="seed-p108")
@@ -1932,7 +1932,7 @@ class Batch1SecurityHardeningTests(unittest.TestCase):
             refreshed = p_ok.refresh_cookie.split(";", 1)[0].split("=", 1)[1]
             self.assertIsNotNone(backend.authenticate({"Cookie": f"qr_admin_8765={refreshed}"}, now_ts=t0 + 401))
 
-    # ---- P3-09: client hint opt-out ----------------------------------------------------------
+    # ---- client hint opt-out ----------------------------------------------------------
     def test_client_hint_can_be_disabled_and_cleared(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(profiles, "STATE", Path(tmp)):
             hint = auth.record_ssh_client_hint(client_script="C:\\Users\\demo\\quota-refresh.ps1")
@@ -1946,17 +1946,17 @@ class Batch1SecurityHardeningTests(unittest.TestCase):
             self.assertFalse(auth.clear_ssh_client_hint())
             self.assertEqual(auth.load_ssh_client_hint(), {})
 
-    # ---- P2-N01 & v1.0.0: independent worker-only status after central rotation ---------------
+    # ---- v1.1.0: independent worker-only status after central rotation ---------------
     def test_worker_only_status_succeeds_after_central_rotation_while_console_still_enforces_fingerprint(self):
         import quota_refresh
 
-        self.assertEqual(quota_refresh.__version__, "1.0.0")
-        self.assertEqual(console_ui.APP_VERSION, "1.0.0")
+        self.assertEqual(quota_refresh.__version__, "1.1.0")
+        self.assertEqual(console_ui.APP_VERSION, "1.1.0")
         ver_out = subprocess.check_output(
             [sys.executable, "-B", "-m", "quota_refresh", "--version"],
             cwd=ROOT, text=True, timeout=15,
         ).strip()
-        self.assertIn("1.0.0", ver_out)
+        self.assertIn("1.1.0", ver_out)
 
         with tempfile.TemporaryDirectory() as primary_dir, tempfile.TemporaryDirectory() as worker_dir:
             primary_state = Path(primary_dir)
